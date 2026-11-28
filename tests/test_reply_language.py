@@ -94,9 +94,10 @@ class TestResolveReplyLanguage:
         cfg = _cfg(tts_engine="chatterbox", tts_piper_model_path=path)
         assert resolve_reply_language(cfg) == "English"
 
-    def test_disabled_tts_leaves_language_unconstrained(self, tmp_path):
-        # Nothing is spoken aloud, so the model may answer in the user's language.
-        assert resolve_reply_language(_cfg(tts_enabled=False)) is None
+    def test_disabled_tts_still_follows_the_configured_voice(self, tmp_path):
+        # The pin follows the configured voice, not the on/off switch: a muted
+        # session still records and plays back through the same voice.
+        assert resolve_reply_language(_cfg(tts_enabled=False)) == "Ukrainian"
 
     def test_unrecognised_engine_leaves_language_unconstrained(self):
         # We only constrain the reply for engines we actually speak through.
@@ -129,5 +130,6 @@ class TestBuildReplyLanguageGuidance:
         assert "Ukrainian" in guidance
         assert "English" not in guidance
 
-    def test_no_guidance_when_tts_disabled(self):
-        assert build_reply_language_guidance(_cfg(tts_enabled=False)) is None
+    def test_guidance_survives_tts_disabled(self):
+        guidance = build_reply_language_guidance(_cfg(tts_enabled=False))
+        assert guidance is not None and "Ukrainian" in guidance

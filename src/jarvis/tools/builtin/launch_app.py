@@ -83,13 +83,13 @@ class LaunchAppTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Open a program, launch a game, play music, or open a website / "
-            "YouTube video on the user's computer. Use for ANY 'open X', "
-            "'launch X', 'play X', 'start X' request (e.g. open Steam, launch "
-            "the game, play my music, open YouTube). Pass target='<what to "
-            "open, as the user named it>'. For a YouTube/web search, also pass "
-            "query='<what to search or watch>'. Only catalogued targets can be "
-            "opened; never invent a file path."
+            "Відкрити програму, запустити гру, увімкнути музику або відкрити сайт "
+            "чи відео на YouTube на комп'ютері користувача. Для БУДЬ-ЯКИХ запитів "
+            "'відкрий X', 'запусти X', 'увімкни X', 'включи музику' (наприклад "
+            "відкрий Steam, запусти гру, відкрий YouTube). Передай target='<що "
+            "відкрити, як назвав користувач>'. Для пошуку на YouTube передай також "
+            "query='<що знайти чи подивитись>'. Відкриваються лише цілі з каталогу; "
+            "не вигадуй шляхи до файлів."
         )
 
     @property

@@ -81,11 +81,10 @@ class SystemStatsTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Report the current state of the user's computer: CPU load, RAM "
-            "usage, disk space, battery level, and GPU utilisation / VRAM "
-            "when an NVIDIA GPU is present. Use for 'how is my system', "
-            "'яке навантаження на процесор', 'скільки вільної пам'яті', "
-            "'system stats', 'battery level' requests. Takes no arguments."
+            "Стан комп'ютера: завантаження процесора, використання оперативної пам'яті, "
+            "місце на дисках, рівень батареї та завантаження відеокарти (відеопам'ять), "
+            "якщо є GPU NVIDIA. Для запитів 'яке навантаження на систему', "
+            "'скільки вільної пам'яті', 'рівень батареї'. Без аргументів."
         )
 
     @property

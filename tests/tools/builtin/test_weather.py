@@ -4,13 +4,15 @@ import pytest
 from unittest.mock import Mock, patch
 import requests
 
-from src.jarvis.tools.builtin.weather import (
+from jarvis.tools.builtin.weather import (
     WeatherTool,
     WMO_CODES,
     _extract_place_from_user_text,
 )
-from src.jarvis.tools.base import ToolContext
-from src.jarvis.tools.types import ToolExecutionResult
+from jarvis.tools.base import ToolContext
+from jarvis.tools.types import ToolExecutionResult
+
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_network")]
 
 
 class TestWeatherTool:
@@ -29,8 +31,7 @@ class TestWeatherTool:
         self.context.cfg.ollama_base_url = ""
         self.context.cfg.ollama_chat_model = ""
         self.context.cfg.llm_chat_model = ""
-        self.context.cfg.tool_router_model = ""
-        self.context.cfg.intent_judge_model = ""
+        self.context.cfg.fast_model = ""
 
     def test_tool_properties(self):
         """Test tool metadata properties."""
@@ -118,51 +119,25 @@ class TestWeatherTool:
         assert result.success is False
         assert "could not find" in result.reply_text.lower()
 
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
-    def test_run_empty_location_uses_fallback(self, mock_location):
-        """Test weather with empty location uses user's detected location as fallback."""
-        # When location detection fails, should return error
+    @pytest.mark.parametrize("args", [None, {}, {"location": None}, {"location": ""}],
+                             ids=["no-args", "omitted", "null", "empty"])
+    @patch('jarvis.tools.builtin.weather.get_location_info')
+    def test_missing_location_uses_fallback(self, mock_location, args):
+        """Missing locations use detection, never geocoding null or empty text."""
         mock_location.return_value = {"error": "Location not available"}
-
-        args = {"location": ""}
         result = self.tool.run(args, self.context)
-
         assert isinstance(result, ToolExecutionResult)
         assert result.success is False
-        assert result.reply_text and any(kw in result.reply_text.lower() for kw in ("location", "city"))
-
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
-    def test_run_none_location_uses_fallback(self, mock_location):
-        """Test weather with location=None uses user's detected location (not geocode 'None')."""
-        # When location detection fails, should return error - NOT try to geocode "None"
-        mock_location.return_value = {"error": "Location not available"}
-
-        # LLM may pass location: null/None instead of omitting the field
-        args = {"location": None}
-        result = self.tool.run(args, self.context)
-
-        assert isinstance(result, ToolExecutionResult)
-        assert result.success is False
-        # Should use fallback, not geocode the string "None"
-        assert result.reply_text and any(kw in result.reply_text.lower() for kw in ("location", "city"))
-        # Verify location detection was called (fallback was attempted)
         mock_location.assert_called_once()
+        assert result.reply_text and any(
+            keyword in result.reply_text.lower() for keyword in ("location", "city")
+        )
 
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
-    def test_run_no_args_uses_fallback(self, mock_location):
-        """Test weather with no arguments uses user's detected location as fallback."""
-        # When location detection fails, should return error
-        mock_location.return_value = {"error": "Location not available"}
-
-        result = self.tool.run(None, self.context)
-
-        assert isinstance(result, ToolExecutionResult)
-        assert result.success is False
-        assert result.reply_text and any(kw in result.reply_text.lower() for kw in ("location", "city"))
-
+    @pytest.mark.parametrize("args", [None, {}, {"location": None}, {"location": ""}],
+                             ids=["no-args", "omitted", "null", "empty"])
     @patch('requests.get')
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
-    def test_run_no_location_with_successful_fallback(self, mock_location, mock_get):
+    @patch('jarvis.tools.builtin.weather.get_location_info')
+    def test_run_no_location_with_successful_fallback(self, mock_location, mock_get, args):
         """Test weather with no location but successful user location detection."""
         # Mock successful location detection with coordinates (no geocoding needed)
         mock_location.return_value = {
@@ -191,7 +166,7 @@ class TestWeatherTool:
         mock_get.return_value = weather_response
 
         # Call with no location - should use fallback coordinates directly
-        result = self.tool.run({}, self.context)
+        result = self.tool.run(args, self.context)
 
         assert isinstance(result, ToolExecutionResult)
         assert result.success is True
@@ -202,8 +177,8 @@ class TestWeatherTool:
         assert mock_get.call_count == 1
 
     @patch('requests.get')
-    @patch('src.jarvis.tools.builtin.weather._extract_place_from_user_text')
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
+    @patch('jarvis.tools.builtin.weather._extract_place_from_user_text')
+    @patch('jarvis.tools.builtin.weather.get_location_info')
     def test_auto_detect_fail_falls_back_to_user_text(
         self, mock_location, mock_extract, mock_get,
     ):
@@ -257,8 +232,8 @@ class TestWeatherTool:
         called_text = mock_extract.call_args[0][0]
         assert "London" in called_text
 
-    @patch('src.jarvis.tools.builtin.weather._extract_place_from_user_text')
-    @patch('src.jarvis.tools.builtin.weather.get_location_info')
+    @patch('jarvis.tools.builtin.weather._extract_place_from_user_text')
+    @patch('jarvis.tools.builtin.weather.get_location_info')
     def test_auto_detect_fail_and_no_place_in_text_asks_user(
         self, mock_location, mock_extract,
     ):
@@ -277,29 +252,18 @@ class TestWeatherTool:
             kw in result.reply_text.lower() for kw in ("location", "city")
         )
 
+    @pytest.mark.parametrize("failure,expected", [
+        (requests.exceptions.Timeout("Connection timed out"), ("timeout", "taking too long")),
+        (requests.exceptions.ConnectionError("Network error"), ("unavailable",)),
+    ], ids=["timeout", "connection"])
     @patch('requests.get')
-    def test_run_network_timeout(self, mock_get):
-        """Test weather with network timeout."""
-        mock_get.side_effect = requests.exceptions.Timeout("Connection timed out")
-
-        args = {"location": "London"}
-        result = self.tool.run(args, self.context)
-
+    def test_run_network_failure(self, mock_get, failure, expected):
+        """Weather failures return an honest explanation without crashing."""
+        mock_get.side_effect = failure
+        result = self.tool.run({"location": "London"}, self.context)
         assert isinstance(result, ToolExecutionResult)
         assert result.success is False
-        assert "timeout" in result.reply_text.lower() or "taking too long" in result.reply_text.lower()
-
-    @patch('requests.get')
-    def test_run_network_error(self, mock_get):
-        """Test weather with network error."""
-        mock_get.side_effect = requests.exceptions.ConnectionError("Network error")
-
-        args = {"location": "London"}
-        result = self.tool.run(args, self.context)
-
-        assert isinstance(result, ToolExecutionResult)
-        assert result.success is False
-        assert "unavailable" in result.reply_text.lower()
+        assert any(message in result.reply_text.lower() for message in expected)
 
     def test_wmo_codes_coverage(self):
         """Test that WMO codes dictionary has expected entries."""
@@ -418,8 +382,7 @@ class TestExtractPlaceFromUserText:
         cfg.ollama_base_url = "http://localhost:11434"
         cfg.ollama_chat_model = "gemma4:e2b"
         cfg.llm_chat_model = "gemma4:e2b"
-        cfg.tool_router_model = ""
-        cfg.intent_judge_model = ""
+        cfg.fast_model = ""
         cfg.llm_tools_timeout_sec = 8.0
         return cfg
 
@@ -435,8 +398,7 @@ class TestExtractPlaceFromUserText:
         cfg.ollama_base_url = ""
         cfg.ollama_chat_model = ""
         cfg.llm_chat_model = ""
-        cfg.tool_router_model = ""
-        cfg.intent_judge_model = ""
+        cfg.fast_model = ""
         assert _extract_place_from_user_text("weather in London", cfg) is None
 
     def _patched_backend(self, return_value):
@@ -446,7 +408,7 @@ class TestExtractPlaceFromUserText:
         backend = Mock()
         backend.direct.return_value = return_value
         return patch(
-            "src.jarvis.tools.builtin.weather.get_llm_backend",
+            "jarvis.tools.builtin.weather.get_llm_backend",
             return_value=backend,
         )
 
@@ -460,12 +422,10 @@ class TestExtractPlaceFromUserText:
             got = _extract_place_from_user_text("weather paris?", self._cfg())
         assert got == "Paris"
 
-    def test_none_sentinel_returns_none(self):
-        for sentinel in ("none", "None", "NONE", "n/a", "unknown"):
-            with self._patched_backend(sentinel):
-                assert _extract_place_from_user_text(
-                    "what's the weather", self._cfg()
-                ) is None
+    @pytest.mark.parametrize("sentinel", ["none", "None", "NONE", "n/a", "unknown"])
+    def test_none_sentinel_returns_none(self, sentinel):
+        with self._patched_backend(sentinel):
+            assert _extract_place_from_user_text("what's the weather", self._cfg()) is None
 
     def test_sentence_response_rejected(self):
         """If the model explains instead of answering, treat it as no-place."""
@@ -477,3 +437,190 @@ class TestExtractPlaceFromUserText:
         with self._patched_backend("x" * 200):
             got = _extract_place_from_user_text("weather", self._cfg())
         assert got is None
+
+
+class TestGeocodeLanguageCascade:
+    """Geocoding must try the utterance's language before English.
+
+    Non-Latin city names (Ukrainian Cyrillic, etc.) only match when the
+    query language matches the language of the name, so a single
+    English-only lookup silently failed for non-English utterances. The
+    tool therefore probes ``language=<utterance lang>`` first and retries
+    with ``language=en`` only when that yields no results.
+    """
+
+    def _setup(self):
+        self.tool = WeatherTool()
+        self.context = Mock(spec=ToolContext)
+        self.context.user_print = Mock()
+        self.context.cfg = Mock()
+        # Keep the auto-detect fallback path inert: no user text, no
+        # place-extractor model configured.
+        self.context.redacted_text = ""
+        self.context.cfg.ollama_base_url = ""
+        self.context.cfg.ollama_chat_model = ""
+        self.context.cfg.llm_chat_model = ""
+        self.context.cfg.fast_model = ""
+
+    @staticmethod
+    def _geo_response(results):
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"results": results}
+        resp.raise_for_status = Mock()
+        return resp
+
+    @staticmethod
+    def _weather_response():
+        resp = Mock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "current": {
+                "temperature_2m": 15.5,
+                "apparent_temperature": 14.0,
+                "relative_humidity_2m": 65,
+                "weather_code": 2,
+                "wind_speed_10m": 12.0,
+                "wind_gusts_10m": 20.0,
+            }
+        }
+        resp.raise_for_status = Mock()
+        return resp
+
+    @staticmethod
+    def _geocode_languages(mock_get):
+        """Languages used by each geocoding call, in call order."""
+        langs = []
+        for call in mock_get.call_args_list:
+            url = call.args[0] if call.args else call.kwargs.get("url", "")
+            if "geocoding-api.open-meteo.com" in str(url):
+                langs.append(call.kwargs["params"]["language"])
+        return langs
+
+    @patch('requests.get')
+    def test_ukrainian_utterance_geocodes_uk_first_then_english(self, mock_get):
+        """A 'uk' utterance probes geocoding in Ukrainian; only an empty
+        result list triggers the English retry."""
+        self._setup()
+        self.context.language = "uk"
+        mock_get.side_effect = [
+            self._geo_response([]),  # 'uk' query: no results
+            self._geo_response([{   # 'en' retry: hit
+                "latitude": 50.45, "longitude": 30.52,
+                "name": "Kyiv", "country": "Ukraine",
+            }]),
+            self._weather_response(),
+        ]
+
+        result = self.tool.run({"location": "Київ"}, self.context)
+
+        assert isinstance(result, ToolExecutionResult)
+        assert result.success is True
+        assert self._geocode_languages(mock_get) == ["uk", "en"]
+
+    @patch('requests.get')
+    def test_ukrainian_utterance_stops_after_uk_hit(self, mock_get):
+        """When the utterance language already matches, no English retry
+        is issued — one geocode call per cascade step, not both always."""
+        self._setup()
+        self.context.language = "uk"
+        mock_get.side_effect = [
+            self._geo_response([{
+                "latitude": 50.45, "longitude": 30.52, "name": "Kyiv",
+            }]),
+            self._weather_response(),
+        ]
+
+        result = self.tool.run({"location": "Київ"}, self.context)
+
+        assert isinstance(result, ToolExecutionResult)
+        assert result.success is True
+        assert self._geocode_languages(mock_get) == ["uk"]
+
+    @patch('requests.get')
+    def test_english_utterance_makes_single_geocode_call(self, mock_get):
+        """An 'en' utterance must not pay a redundant retry: exactly one
+        geocode call, in English."""
+        self._setup()
+        self.context.language = "en"
+        mock_get.side_effect = [
+            self._geo_response([{
+                "latitude": 51.5074, "longitude": -0.1278, "name": "London",
+            }]),
+            self._weather_response(),
+        ]
+
+        result = self.tool.run({"location": "London"}, self.context)
+
+        assert isinstance(result, ToolExecutionResult)
+        assert result.success is True
+        assert self._geocode_languages(mock_get) == ["en"]
+
+    @patch('requests.get')
+    def test_missing_language_attribute_defaults_to_english(self, mock_get):
+        """Outside the voice path ``context.language`` is None; the tool
+        must treat absence as English rather than crashing."""
+        self._setup()
+        self.context.language = None
+        mock_get.side_effect = [
+            self._geo_response([{
+                "latitude": 51.5074, "longitude": -0.1278, "name": "London",
+            }]),
+            self._weather_response(),
+        ]
+
+        result = self.tool.run({"location": "London"}, self.context)
+
+        assert isinstance(result, ToolExecutionResult)
+        assert result.success is True
+        assert self._geocode_languages(mock_get) == ["en"]
+
+
+class TestWeatherToolDescription:
+    """Description contract pinned by the ua-build weather fix."""
+
+    def test_description_does_not_claim_location_questions_preanswered(self):
+        """The tool accepts named places in the optional 'location'
+        argument, so the description must no longer tell the router that
+        location questions are answered elsewhere in the context."""
+        desc = WeatherTool().description.lower()
+        assert "location questions" not in desc
+        # The NOT-for list is now limited to time-of-day/date questions.
+        assert "not for time-of-day" in desc
+        assert "date" in desc.split("not for", 1)[1].split("questions", 1)[0]
+
+    def test_description_documents_optional_location_argument(self):
+        """Named-place routing needs the description to advertise that a
+        city goes into the 'location' argument."""
+        desc = WeatherTool().description.lower()
+        assert "location" in desc
+        assert "place" in desc
+
+
+class TestPlaceExtractionPrompt:
+    """The extractor prompt must demand the dictionary (nominative) form
+    of a place name — and prefer its Latin-alphabet spelling — so the
+    geocoding database can match it regardless of the utterance's grammar.
+    """
+
+    def _cfg(self):
+        cfg = Mock()
+        cfg.ollama_base_url = "http://localhost:11434"
+        cfg.ollama_chat_model = "gemma4:e2b"
+        cfg.llm_chat_model = "gemma4:e2b"
+        cfg.fast_model = ""
+        cfg.llm_tools_timeout_sec = 8.0
+        return cfg
+
+    def test_prompt_demands_nominative_latin_form(self):
+        backend = Mock()
+        backend.direct.return_value = "Kyiv"
+        with patch(
+            "jarvis.tools.builtin.weather.get_llm_backend",
+            return_value=backend,
+        ):
+            _extract_place_from_user_text("погода у Києві", self._cfg())
+
+        sys_prompt = backend.direct.call_args[0][1].lower()
+        assert "nominative" in sys_prompt
+        assert "latin" in sys_prompt

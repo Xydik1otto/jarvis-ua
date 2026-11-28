@@ -1,8 +1,7 @@
 """Provider-agnostic LLM backend interface.
 
-Every supported local LLM runtime (Ollama today; OpenAI-compatible
-servers like LM Studio / oMLX, and Anthropic-compatible servers in
-later PRs) implements this ABC. Callers obtain an instance via
+Ollama and OpenAI-compatible local servers implement this ABC.
+Production callers obtain an instance via
 ``jarvis.llm.get_llm_backend(settings)`` and never construct backends
 directly so the chosen runtime can swap based on user config.
 
@@ -15,6 +14,63 @@ plus the same args and forwards to the matching backend method.
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
+
+
+# Fields allowed per message ``role`` in the OpenAI Chat Completions schema.
+# Any field outside this set (e.g. engine-internal annotations like
+# ``tool_name``, ``tool_failed``, ``_is_context_injected``) MUST be
+# stripped before the message reaches the wire, because strict servers
+# (llama.cpp, vLLM, etc.) reject unknown fields with 400.
+_ALLOWED_FIELDS_BY_ROLE: Dict[str, set[str]] = {
+    "system": {"role", "content", "name"},
+    "user": {"role", "content", "name"},
+    "assistant": {"role", "content", "tool_calls", "name", "reasoning_content"},
+    "tool": {"role", "tool_call_id", "content"},
+}
+
+
+def strip_nonstandard_message_fields(
+    messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return a new list of messages with fields not in the OpenAI Chat
+    Completions schema removed.
+
+    The reply engine annotates some messages with internal fields it
+    uses for duplicate detection and carry-over logic (``tool_name``,
+    ``tool_failed`` on tool messages, ``_is_context_injected`` on
+    system messages).  These must be stripped before the payload is
+    serialised because strict servers (e.g. llama.cpp serving Gemma-4)
+    reject unknown fields with a 400 ``Invalid 'messages'`` error.
+
+    Each message retains only the fields allowed for its ``role``;
+    messages whose role is not in the known set are returned as-is
+    (empty dict fallback) so future roles (``developer``, ``function``)
+    are not silently dropped.
+    """
+    allowed = _ALLOWED_FIELDS_BY_ROLE.get
+    cleaned: List[Dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        fields = allowed(role)
+        if fields is not None:
+            cleaned.append({k: v for k, v in msg.items() if k in fields})
+        else:
+            # Unknown role — keep all fields rather than risk dropping
+            # functionality the caller depends on.
+            cleaned.append(dict(msg))
+    return cleaned
+
+
+def response_is_incomplete(data: Dict[str, Any]) -> bool:
+    """Recognise explicit generation limits and unfinished server responses."""
+    if data.get("done") is False or data.get("done_reason") == "length":
+        return True
+    choices = data.get("choices")
+    return bool(
+        isinstance(choices, list) and choices
+        and isinstance(choices[0], dict)
+        and choices[0].get("finish_reason") == "length"
+    )
 
 
 class ToolsNotSupportedError(Exception):
@@ -34,7 +90,7 @@ class LLMBackend(ABC):
 
     Implementations are responsible for translating the calls below
     into their native HTTP shape (Ollama ``/api/chat``, OpenAI
-    ``/chat/completions``, Anthropic ``/v1/messages``, etc.) and for
+    ``/chat/completions``) and for
     normalising responses into the formats described per-method.
     """
 
@@ -48,9 +104,12 @@ class LLMBackend(ABC):
         thinking: bool = False,
         num_ctx: int = 4096,
         temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> Optional[str]:
         """Single-shot system+user prompt; returns the assistant text or
-        ``None`` on timeout / error / empty response."""
+        ``None`` on timeout / error / empty response. Pass ``max_tokens``
+        to cap the generation length — essential for small reasoning
+        models that otherwise loop endlessly on classification tasks."""
 
     @abstractmethod
     def streaming(
@@ -100,7 +159,12 @@ class LLMBackend(ABC):
         available locally. Returns an empty list on error or when the
         runtime exposes no listing endpoint."""
 
-    def warm_up(self, model: str, timeout_sec: float = 60.0) -> bool:
+    def warm_up(
+        self,
+        model: str,
+        timeout_sec: float = 60.0,
+        keep_alive: str = "30m",
+    ) -> bool:
         """Page ``model`` into the runtime's resident memory ahead of the
         first real request. Default implementation is a no-op suitable for
         runtimes without per-call model unloading (OpenAI-compatible servers

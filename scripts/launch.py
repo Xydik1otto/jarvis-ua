@@ -1,4 +1,4 @@
-"""Cross-platform launcher for Claude Code preview_start.
+"""Cross-platform launcher for dev-assistant preview_start.
 
 Detects the OS and delegates to the appropriate platform-specific script
 (bat on Windows, sh on macOS/Linux). Can be invoked with any Python 3.x.

@@ -241,7 +241,7 @@ def test_registry_contains_persona_tool():
     assert "запам'ятай" in description
     assert "моє ім'я" in description
     assert "звертайся до мене" in description
-    assert "remember my name" in description
+    assert "запам'ятай" in description
 
 
 @pytest.mark.unit

@@ -63,11 +63,15 @@ def _create_listener(**kwargs):
     mock_cfg.tts_rate = 200
     mock_cfg.transcript_buffer_duration_sec = 120.0
     mock_cfg.intent_judge_model = "gemma4:e2b"
+    mock_cfg.fast_model = "gemma4:e2b"
+    from jarvis.config import get_default_config as _gdc
+    mock_cfg.stop_command_fuzzy_ratio = _gdc()["stop_command_fuzzy_ratio"]
     mock_cfg.ollama_base_url = "http://127.0.0.1:11434"
     mock_cfg.intent_judge_timeout_sec = 3.0
     mock_db = MagicMock()
     mock_tts = MagicMock()
     mock_tts.enabled = True
+    mock_tts.preparing_request_at.return_value = None
     mock_tts.is_speaking.return_value = kwargs.get("tts_speaking", False)
     mock_dialogue_memory = MagicMock()
 
@@ -85,7 +89,7 @@ def _create_listener(**kwargs):
 def _make_judgment(directed=True, query="", stop=False, confidence="high", reasoning="test"):
     """Build an IntentJudgment."""
     return IntentJudgment(
-        directed=directed, query=query, stop=stop,
+        directed=directed, stop=stop,
         confidence=confidence, reasoning=reasoning,
     )
 
@@ -162,6 +166,18 @@ def _wait_for_state(listener, state, timeout=2.0):
 def _pending_query(listener) -> str:
     """Return the accepted (pending) query text, empty when rejected."""
     return listener.state_manager.get_pending_query()
+
+
+def _process_transcript(listener, text, **kwargs):
+    """Deliver a transcript with TTS context from its simulated capture time."""
+    listener._process_transcript(
+        text,
+        captured_during_tts=bool(listener.tts and listener.tts.is_speaking()),
+        captured_tts_start_time=listener.echo_detector._tts_start_time,
+        generation=listener._capture_generation,
+        **kwargs,
+        language=None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +298,7 @@ class TestFollowupWindowBehaviour:
         _install_intent_judge(listener, _make_judgment(query="яка погода у Києві"))
 
         now = time.time()
-        listener._process_transcript("яка погода у Києві", 0.01, now, now + 0.5)
+        _process_transcript(listener, "яка погода у Києві", utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5)
 
         assert "яка погода" in _pending_query(listener)
 
@@ -293,11 +309,11 @@ class TestFollowupWindowBehaviour:
         _install_intent_judge(listener, _make_judgment(query="який день сьогодні"))
 
         now = time.time()
-        listener._process_transcript("джарвіс, який день сьогодні", 0.01, now, now + 0.5)
+        _process_transcript(listener, "джарвіс, який день сьогодні", utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5)
 
-        query = _pending_query(listener)
-        assert "який день" in query
-        assert "джарвіс" not in query
+        # Upstream v1.34 dropped the judge's query field: the transcript is
+        # accepted verbatim, wake word included.
+        assert "джарвіс, який день" in _pending_query(listener)
 
     def test_wake_word_phrase_works_without_intent_judge(self):
         """With no judge available, the wake-word path still handles phrases."""
@@ -306,11 +322,10 @@ class TestFollowupWindowBehaviour:
         listener._intent_judge = None
 
         now = time.time()
-        listener._process_transcript("джарвіс скільки часу", 0.01, now, now + 0.5)
+        _process_transcript(listener, "джарвіс скільки часу", utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5)
 
-        query = _pending_query(listener)
-        assert "скільки часу" in query
-        assert "джарвіс" not in query
+        # Transcript accepted verbatim (no judge-side wake-word stripping).
+        assert "джарвіс скільки часу" in _pending_query(listener)
 
     def test_non_echo_phrase_accepted_via_fallback(self):
         """When the judge is unavailable, non-echo speech is still accepted."""
@@ -319,7 +334,7 @@ class TestFollowupWindowBehaviour:
         _install_intent_judge(listener, None)
 
         now = time.time()
-        listener._process_transcript("а що скажеш про завтра", 0.01, now, now + 0.5)
+        _process_transcript(listener, "а що скажеш про завтра", utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5)
 
         assert "завтра" in _pending_query(listener)
 
@@ -332,7 +347,7 @@ class TestFollowupWindowBehaviour:
         judge = _install_intent_judge(listener, _make_judgment(query="яка погода"))
 
         now = time.time()
-        listener._process_transcript("яка погода", 0.01, now, now + 0.5)
+        _process_transcript(listener, "яка погода", utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5)
 
         assert _pending_query(listener) == ""
         judge.judge.assert_not_called()
@@ -361,7 +376,7 @@ class TestFollowupWindowEchoGuard:
         judge = _install_intent_judge(listener, _make_judgment(query="прогноз"))
 
         now = time.time()
-        listener._process_transcript("також я знайшов прогноз погоди на тиждень", 0.004, now, now + 0.5)
+        _process_transcript(listener, "також я знайшов прогноз погоди на тиждень", utterance_energy=0.004, utterance_start_time=now, utterance_end_time=now + 0.5)
 
         assert _pending_query(listener) == ""
         judge.judge.assert_not_called()
@@ -374,7 +389,7 @@ class TestFollowupWindowEchoGuard:
         assert _activate_followup_window(listener) is True
 
         now = time.time()
-        listener._process_transcript("ось що я знайшов у мережі сьогодні", 0.004, now, now + 0.5)
+        _process_transcript(listener, "ось що я знайшов у мережі сьогодні", utterance_energy=0.004, utterance_start_time=now, utterance_end_time=now + 0.5)
         assert _pending_query(listener) == ""
 
         # The window must still expire on its original schedule.
@@ -387,8 +402,9 @@ class TestFollowupWindowEchoGuard:
         listener.echo_detector.track_tts_start("Дозвольте я підкажу відповідь на це питання", 0.004)
 
         now = time.time()
-        listener._process_transcript(
-            "дозвольте я підкажу відповідь на це питання", 0.004, now, now + 0.5
+        _process_transcript(
+            listener, "дозвольте я підкажу відповідь на це питання",
+            utterance_energy=0.004, utterance_start_time=now, utterance_end_time=now + 0.5,
         )
 
         assert _pending_query(listener) == ""
@@ -404,8 +420,9 @@ class TestFollowupWindowEchoGuard:
         _install_intent_judge(listener, _make_judgment(query="розкажи докладніше про перший варіант"))
 
         now = time.time()
-        listener._process_transcript(
-            "розкажи докладніше про перший варіант", 0.01, now, now + 0.5
+        _process_transcript(
+            listener, "розкажи докладніше про перший варіант",
+            utterance_energy=0.01, utterance_start_time=now, utterance_end_time=now + 0.5,
         )
 
         assert "варіант" in _pending_query(listener)

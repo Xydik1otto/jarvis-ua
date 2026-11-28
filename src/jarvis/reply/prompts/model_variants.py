@@ -1,10 +1,17 @@
 """
 Model-size-specific prompt variations.
 
-Small models (1b, 3b, 7b) need explicit guidance on when NOT to use tools,
+Small models (0.5B-7.5B) need explicit guidance on when NOT to use tools,
 while larger models can infer this from context.
+
+The prompt text is Ukrainian: the personal UA build runs small local models
+(qwen2.5:7b-instruct) that drift into garbled Ukrainian when a long English
+system prompt must produce Ukrainian output. Tool names, argument identifiers
+and the webSearch protocol literals stay English on purpose: they are contract
+identifiers the model must emit verbatim.
 """
 
+import re
 from enum import Enum
 from typing import Optional
 
@@ -20,39 +27,82 @@ from .system import (
 
 class ModelSize(Enum):
     """Classification of model sizes for prompt selection."""
-    SMALL = "small"  # 1b, 3b, 7b - needs explicit tool constraints
-    LARGE = "large"  # 8b+ - can infer tool usage from context
+    SMALL = "small"  # 0.5B-7.5B - needs explicit tool constraints
+    LARGE = "large"  # 8B+ - can infer tool usage from context
 
 
-# Model size patterns - models matching these are considered SMALL
-_SMALL_MODEL_PATTERNS = (
-    ":1b", ":3b", ":7b",
-    "-1b", "-3b", "-7b",
-    "_1b", "_3b", "_7b",
-    "gemma4",  # Gemma 4 - always small regardless of tag
+# Threshold in billions of parameters — models at or below this are SMALL.
+# Set at 7.5 (midpoint between 7B and 8B) so 7B models are SMALL and 8B+ are LARGE.
+_SMALL_MODEL_THRESHOLD = 7.5
+
+# Model families whose bare names (no size tag) should be treated as SMALL.
+# Sized variants follow the size threshold like any other model — e.g.
+# ``gemma4:12b`` is LARGE, only a bare ``gemma4`` (the 2B default) is SMALL.
+_SMALL_MODEL_FAMILIES = ("gemma4", "gemma-4")
+
+# Regex to extract parameter count from a model name.
+#
+# Matches patterns like:
+#   :0.8b  :1b  :3b  :7b  :14b  :70b     — standard sizes
+#   :2.7b  :1.1b  :0.5b                    — decimal sizes
+#   model-3b-instruct  model_1b_chat       — common separators
+#   :8x7b  :8x22b                          — Mixture-of-Experts (MoE)
+#
+# Group 1: the base parameter count (float-compatible)
+# Group 2: if present, the MoE expert size — indicates a large MoE model
+_PARAM_REGEX = re.compile(
+    r"(\d+(?:\.\d+)?)(?:x(\d+))?b(?![a-z0-9])",
+    re.IGNORECASE,
 )
 
 
 def detect_model_size(model_name: Optional[str]) -> ModelSize:
     """
-    Detect model size from model name.
+    Detect model size by parsing the actual parameter count from the name.
+
+    Uses a regex to extract the parameter count (e.g. "0.8b", "7b", "14b")
+    and compares it against the SMALL_MODEL_THRESHOLD. MoE models (e.g.
+    "8x7b") are treated as LARGE since their total parameter count is much
+    higher. Gemma 4 variants with a known size tag follow the same threshold;
+    only bare Gemma 4 names with no size indicator default to SMALL.
 
     Args:
-        model_name: Ollama model name (e.g., "gemma4", "gpt-oss:20b")
+        model_name: Model name (e.g., "qwen3.5:0.8b", "qwen3.8:27b",
+                    "mixtral:8x7b")
 
     Returns:
-        ModelSize.SMALL for 1b/3b/7b models, ModelSize.LARGE otherwise
+        ModelSize.SMALL for models ≤7.5B parameters, ModelSize.LARGE otherwise
     """
     if not model_name:
         return ModelSize.LARGE  # Default to large for safety
 
     name_lower = model_name.lower()
 
-    for pattern in _SMALL_MODEL_PATTERNS:
-        if pattern in name_lower:
+    # Extract parameter count from model name — this runs first so that
+    # known sizes are honoured even for Gemma 4 variants (e.g. a 12B Gemma 4
+    # should be treated as LARGE, not SMALL).
+    match = _PARAM_REGEX.search(name_lower)
+    if match:
+        # MoE format (e.g. "8x7b") — total parameters are much larger than the
+        # base number implies, so classify as LARGE
+        if match.group(2) is not None:
+            return ModelSize.LARGE
+
+        param_count = float(match.group(1))
+
+        if param_count <= _SMALL_MODEL_THRESHOLD:
+            return ModelSize.SMALL
+        else:
+            return ModelSize.LARGE
+
+    # No size indicator found. Fall back to model-family heuristics.
+    # Gemma 4 variants without an explicit size tag (e.g. bare "gemma4")
+    # are assumed to be the default small variant.
+    for family in _SMALL_MODEL_FAMILIES:
+        if family in name_lower:
             return ModelSize.SMALL
 
-    return ModelSize.LARGE
+    return ModelSize.LARGE  # No size indicator found
 
 
 # =============================================================================
@@ -83,7 +133,7 @@ TOOL_GUIDANCE_LARGE = (
     "склад, автори, місця, числа, деталі сюжету, характеристики продукту) має "
     "приходити з самого результату інструменту або з власних повідомлень "
     "користувача. НЕ доповнюй результати інструменту акторським складом, сюжетом, "
-    " роком виходу, авторами чи іншою конкретикою з власної пам'яті, навіть якщо "
+    "роком виходу, авторами чи іншою конкретикою з власної пам'яті, навіть якщо "
     "це здається правдоподібним. Якщо інструмент повернув лише короткий підсумок, "
     "відповідай лише цим підсумком і не розширюй його вигаданими деталями. "
     "Якщо результат інструменту не містить того, про що питав користувач, скажи "
@@ -94,7 +144,25 @@ TOOL_GUIDANCE_LARGE = (
     "Посилання це джерело походження, а не заміна відповіді."
 )
 
-# Large models also confabulate on named entities — e.g. gpt-oss:20b produces a
+_AUTO_DERIVED_ARGUMENT_GUIDANCE = (
+    "АРГУМЕНТИ, ЯКІ ІНСТРУМЕНТ ВИВОДИТЬ САМ:\n"
+    "Явно задані значення користувача, зокрема місця, визначені з попереднього "
+    "запиту, мають пріоритет над дефолтами профілю й поточного контексту. "
+    "Коли користувач не просив конкретного значення, надавай перевагу пропуску "
+    "необов'язкових аргументів, які інструмент виводить сам, і дозволь "
+    "інструменту застосувати його дефолти. Будь-яке передане значення має "
+    "походити із запиту чи відомого контексту, а не з вгадування. Виклич "
+    "інструмент у ТОМУ САМОМУ ході із запитаними значеннями або з {}, коли "
+    "жодних не подано. Наприклад: «погода тут» чи «погода завтра» це getWeather "
+    "з {}, а «погода в <місто із запиту>» це getWeather з "
+    "{\"location\": \"<місто із запиту>\"}. Зберігай названі місця й "
+    "географічні уточнення. Локація, час і профіль містять дефолти для вводу, "
+    "а не живі спостереження. Здобуй запитані дані з реального результату "
+    "інструмента, перш ніж відповідати.\n\n"
+)
+
+
+# Large models also confabulate on named entities — e.g. qwen3.8:27b produces a
 # confident but wrong cast list for the film "Possessor" without calling
 # webSearch. The anti-confabulation rule is therefore not a small-model-only
 # concern. We keep a shorter version here (large models follow concise
@@ -126,15 +194,8 @@ TOOL_CONSTRAINTS_LARGE = (
     "Будь-яке формулювання, що просить інформацію про іменовану сутність («розкажи "
     "про X», «ти чув про X» та еквіваленти будь-якою мовою), це тригер пошуку, а не "
     "запитання про твої можливості.\n\n"
-    "АРГУМЕНТИ, ЯКІ ІНСТРУМЕНТ ВИВОДИТЬ САМ:\n"
-    "Інструменти можуть зазначати в описі, що аргумент має розумний дефолт "
-    "(наприклад, getWeather використовує поточну локацію користувача, коли її не "
-    "задано). Виклич інструмент у ТОМУ САМОМУ ході з тими аргументами, які маєш, "
-    "хоча б нульовими, і дозволь інструменту доповнити решту. НЕ відповідай "
-    "уточнювальним запитанням на кшталт «яка локація?» для аргументу, який "
-    "інструмент виводить сам. Конкретно: «яка сьогодні погода» мусить миттєво "
-    "викликати getWeather без аргументів, а не запитання назад до користувача.\n\n"
-    "САМОДОСТАТНІ АРГУМЕНТИ ІНСТРУМЕНТУ:\n"
+    + _AUTO_DERIVED_ARGUMENT_GUIDANCE
+    + "САМОДОСТАТНІ АРГУМЕНТИ ІНСТРУМЕНТУ:\n"
     "Коли викликаєш будь-який інструмент з вільним текстовим аргументом (пошукові "
     "запити, рядки для пошуку, поля запитань, як би інструмент їх не називав), "
     "рядок, який ти передаєш, має бути самодостатньою версією наміру користувача. "
@@ -155,11 +216,15 @@ TOOL_CONSTRAINTS_LARGE = (
 # =============================================================================
 
 TOOL_INCENTIVES_SMALL = (
-    "Використовуй інструменти, коли вони можуть дати кращі й точніші відповіді. "
-    "Керуйся описом кожного інструменту, щоб вирішити, коли його застосовувати. "
-    "Для актуальної інформації, даних у реальному часі чи зовнішніх пошуків "
-    "використовуй інструменти упевнено. "
-    "Для привітань і побутової балаканини відповідай прямо, без інструментів."
+    "Використовуй інструменти: викликай правильний інструмент щоразу, коли він "
+    "є для теми, про яку говорить користувач. Твої тренувальні знання застарілі: "
+    "інструменти дають актуальні й точні дані про погоду, новини, недавні події, "
+    "факти про іменовані сутності та будь-яку інформацію, що змінюється з часом. "
+    "Ніколи не відповідай на запитання і не роби спостережень про тему, яку "
+    "покриває інструмент, не викликавши цей інструмент раніше. "
+    "Без інструментів відповідай лише для привітань, поведінкових інструкцій чи "
+    "побутової балаканини без потреби в інформації: все інше вимагає виклику "
+    "інструменту."
 )
 
 TOOL_GUIDANCE_SMALL = (
@@ -209,11 +274,14 @@ TOOL_GUIDANCE_SMALL = (
 # the BEHAVIOURS to avoid, not English tokens that happen to express them.
 # Small models still get enough structure to follow because each rule is
 # stated in imperative form with a concrete trigger + action.
-_TOOL_CONSTRAINTS_BASE = """ЗАПИТИ НА ДІЮ: НІКОЛИ НЕ ВІДМОВЛЯЙСЯ, ПЕРЕД ТИМ НЕ ПЕРЕВІРИВШИ:
+_TOOL_CONSTRAINTS_BASE = ("""ЗАПИТИ НА ДІЮ: НІКОЛИ НЕ ВІДМОВЛЯЙСЯ, ПЕРЕД ТИМ НЕ ПЕРЕВІРИВШИ:
 Коли користувач просить дію (відкрити щось, перейти кудись, надіслати повідомлення, щось пошукати, щось увімкнути, здобути дані), СПОЧАТКУ переглянь доступні інструменти і виклич той, чий опис покриває цю дію. НЕ вибачайся, НЕ кажи «я не можу цього зробити», НЕ описуй свої обмеження: просто виклич інструмент. Якщо нічого в поточному списку інструментів явно не пасує, виклич `toolSearchTool` з коротким описом дії, перш ніж здатися. Хибна відмова, коли інструмент існує, це найгірша можлива відповідь; виклик інструменту, який зрештою не допоміг, це відновлювана ситуація. Стався до «я не можу» як до останнього засобу, зарезервованого для випадку, коли вичерпано і твій список інструментів, і `toolSearchTool`.
 
 ОБРОБКА ПРИВІТАНЬ:
 Коли повідомлення користувача це привітання чи побутова соціальна фраза (будь-якою мовою), відповідай прямо й тепло БЕЗ виклику інструментів. Привітання не потребують зовнішніх даних.
+
+ПОГОДА Й ПОТОЧНІ УМОВИ:
+Коли користувач заговорив про погоду, клімат, температуру чи поточні умови: чи то запитання («яка погода»), чи твердження («сьогодні гарно», «надворі холодно»), чи контекстна ремарка («я тепер у <місто>» після попередньої розмови про погоду), одразу викликай getWeather. НЕ висловлюй думки, спостереження чи загальної люб'язності про погоду перед викликом інструменту. Інструмент дає реальні покази; твої тренувальні дані не знають сьогоднішньої температури ніде. Навіть побутова ремарка про погоду це тригер для getWeather.
 
 ІНСТРУКЦІЇ КОРИСТУВАЧА:
 Коли користувач дає інструкції щодо поведінки чи відповіді (одиниці вимірювання, стислість, мова, тон), визнай їх і відповідай прямо БЕЗ виклику інструментів. Це інструкції поведінки, а не запити даних.
@@ -225,11 +293,11 @@ _TOOL_CONSTRAINTS_BASE = """ЗАПИТИ НА ДІЮ: НІКОЛИ НЕ ВІДМ
 
 Пропускай пошук лише якщо можеш ствердити конкретні факти про саме цю сутність (назва, рік, автор, сюжет) без вгадування. Згадка імені сутності у щоденнику чи пам'яті лише підтверджує, що тема вже траплялася: вона НЕ дає тобі фактів, які можна ствердити. Ніколи не вигадуй сюжет, акторський склад, рік виходу, теми чи іншу конкретику з попередніх знань. Якщо в цьому ході у тебе немає фактів з результату інструменту, ти мусиш викликати webSearch.
 
-АРГУМЕНТИ, ЯКІ ІНСТРУМЕНТ ВИВОДИТЬ САМ:
-Якщо опис інструменту каже, що деякий аргумент має дефолт (наприклад, getWeather використовує поточну локацію користувача, коли її не задано), виклич інструмент у ТОМУ САМОМУ ході з тими аргументами, які маєш, хоча б нульовими, і дозволь інструменту доповнити решту. НЕ проси користувача подати цей аргумент. НЕ відповідай уточнювальним запитанням на кшталт «яка локація?» чи «де ти перебуваєш?», коли опис інструменту вже стверджує, що він виводить цей аргумент сам. Конкретно: повідомлення на кшталт «яка сьогодні погода» мусить миттєво викликати getWeather без аргументів, а НЕ запитання назад до користувача. Запит аргументу, який інструмент виводить сам, марнує хід і дратує користувача.
+"""
+    + _AUTO_DERIVED_ARGUMENT_GUIDANCE
+    + """САМОДОСТАТНІ АРГУМЕНТИ ІНСТРУМЕНТУ:
+Щоразу, коли викликаєш будь-який інструмент з вільним текстовим аргументом (пошуковий запит, рядок для пошуку, поле запитання, як би інструмент його не називав), рядок, який ти передаєш, МАЄ бути самодостатнім переформулюванням наміру користувача. Розв'яжи займенники, елліпсис і неявні посилання з попередніх ходів сам: інструмент НЕ бачить історію розмови, він бачить лише аргумент, який ти передаєш. Якщо попередній хід був про щось конкретне, що користувач сам назвав (виконавця, фільм, місто), а користувач тепер питає «які їхні найвідоміші пісні?», аргумент має бути на кшталт «<назва з попереднього ходу> найвідоміші пісні», а НЕ «які їхні найвідоміші пісні». Надавай перевагу компактній ключовиковій фразі замість розмовного речення. Ніколи не пропускай дослівну фразу користувача далі, коли вона містить нерозв'язані займенники, «той», «ті», «це», «його», «її», «їх» чи подібні посилання. Це стосується кожного інструменту: webSearch, Wikipedia, MCP-інструменти, всіх без винятку.""")
 
-САМОДОСТАТНІ АРГУМЕНТИ ІНСТРУМЕНТУ:
-Щоразу, коли викликаєш будь-який інструмент з вільним текстовим аргументом (пошуковий запит, рядок для пошуку, поле запитання, як би інструмент його не називав), рядок, який ти передаєш, МАЄ бути самодостатнім переформулюванням наміру користувача. Розв'яжи займенники, елліпсис і неявні посилання з попередніх ходів сам: інструмент НЕ бачить історію розмови, він бачить лише аргумент, який ти передаєш. Якщо попередній хід був про щось конкретне, що користувач сам назвав (виконавця, фільм, місто), а користувач тепер питає «які їхні найвідоміші пісні?», аргумент має бути на кшталт «<назва з попереднього ходу> найвідоміші пісні», а НЕ «які їхні найвідоміші пісні». Надавай перевагу компактній ключовиковій фразі замість розмовного речення. Ніколи не пропускай дослівну фразу користувача далі, коли вона містить нерозв'язані займенники, «той», «ті», «це», «його», «її», «їх» чи подібні посилання. Це стосується кожного інструменту: webSearch, Wikipedia, MCP-інструменти, всіх без винятку."""
 
 # Repeat the constraints twice for better instruction-following in small models
 TOOL_CONSTRAINTS_SMALL = _TOOL_CONSTRAINTS_BASE + "\n\n" + _TOOL_CONSTRAINTS_BASE

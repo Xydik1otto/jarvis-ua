@@ -4,7 +4,7 @@ long-term memory enrichment when the hot-window already covers the topic.
 
 import pytest
 
-from src.jarvis.memory.recall_gate import should_recall
+from jarvis.memory.recall_gate import should_recall
 
 
 @pytest.mark.unit
@@ -47,7 +47,7 @@ class TestShouldRecall:
         assert should_recall("what's the weather in hackney", recent) is True
 
     def test_non_latin_script_query_matches_hot_window(self):
-        """Per CLAUDE.md the gate must be language-agnostic. A Cyrillic query
+        """Per AGENTS.md the gate must be language-agnostic. A Cyrillic query
         covered by a Cyrillic tool result should skip recall just like English.
         """
         recent = [

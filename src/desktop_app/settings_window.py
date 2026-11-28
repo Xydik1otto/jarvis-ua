@@ -8,6 +8,7 @@ Reads/writes config.json directly and groups settings by category.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,7 +25,7 @@ from PyQt6.QtGui import QFont
 
 from jarvis.config import (
     get_default_config, load_config,
-    default_config_path, _save_json, _load_json,
+    get_config_path, _save_json, _load_json,
     SUPPORTED_CHAT_MODELS,
 )
 from jarvis.debug import debug_log
@@ -41,6 +42,7 @@ from desktop_app.themes import (
     THEME_COLOR_LABELS,
 )
 from desktop_app.mcp_catalogue import CATALOGUE, CATALOGUE_BY_NAME, MCPEntry
+from desktop_app.whisper_models import settings_model_choices
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +139,11 @@ def _build_field_metadata() -> List[FieldMeta]:
       "llm", "float", min_val=10, max_val=600, step=10, suffix="s")
     f("llm_embedding_timeout_sec", "Тайм-аут ембедингів", "Максимальна кількість секунд для ембедингів",
       "llm", "float", min_val=5, max_val=300, step=5, suffix="s")
-    f("llm_profile_select_timeout_sec", "Тайм-аут вибору профілю",
-      "Максимальна кількість секунд для вибору профілю",
-      "llm", "float", min_val=5, max_val=120, step=5, suffix="s")
-    f("intent_judge_model", "Модель визначення наміру",
-      "Модель для класифікації намірів",
-      "llm", "choice", choices=model_choices)
+    f("fast_model", "Швидка модель",
+      "Маленька швидка модель для роботи в реальному часі: розпізнавання намірів, "
+      "маршрутизація інструментів, швидкі класифікації. Автоматично підбирає "
+      "типову модель для твого постачальника",
+      "llm", "choice", choices=[("", "Автоматично (рекомендовано)")] + model_choices)
     f("intent_judge_timeout_sec", "Тайм-аут визначення наміру",
       "Максимальна кількість секунд для оцінки наміру",
       "llm", "float", min_val=1, max_val=30, step=0.5, suffix="s")
@@ -254,10 +255,9 @@ def _build_field_metadata() -> List[FieldMeta]:
       "wake", "float", min_val=0.5, max_val=1.0, step=0.01)
     # --- Whisper ---
     f("whisper_model", "Розмір моделі",
-      "Розмір моделі Whisper (tiny/base/small/medium/large)",
+      "Розмір моделі Whisper або посилання на локальну модель",
       "whisper", "choice",
-      choices=[("tiny", "Крихітна"), ("base", "Базова"), ("small", "Мала"),
-               ("medium", "Середня"), ("large-v3", "Large v3")])
+      choices=settings_model_choices())
     f("whisper_backend", "Рушій",
       "Рушій розпізнавання мовлення",
       "whisper", "choice",
@@ -271,9 +271,6 @@ def _build_field_metadata() -> List[FieldMeta]:
       "Рівень квантизації для інференсу",
       "whisper", "choice",
       choices=[("int8", "INT8 (швидко)"), ("float16", "Float16"), ("float32", "Float32")])
-    f("whisper_vad", "Фільтр VAD",
-      "Фільтрувати звук через VAD перед транскрипцією",
-      "whisper", "bool")
     f("whisper_min_confidence", "Мінімальна впевненість",
       "Відкидувати сегменти з низькою впевненістю (захист від галюцинацій)",
       "whisper", "float", min_val=0.0, max_val=1.0, step=0.05)
@@ -299,9 +296,6 @@ def _build_field_metadata() -> List[FieldMeta]:
       "vad", "int", min_val=500, max_val=10000, step=500, suffix="ms")
 
     # --- Timing & Windows ---
-    f("voice_block_seconds", "Розмір блоку звуку",
-      "Розмір блоку звуку для обробки",
-      "timing", "float", min_val=0.5, max_val=10.0, step=0.5, suffix="s")
     f("voice_collect_seconds", "Вікно збору мовлення",
       "Час на збір мовлення після слова-активатора",
       "timing", "float", min_val=1.0, max_val=30.0, step=0.5, suffix="s")
@@ -314,9 +308,6 @@ def _build_field_metadata() -> List[FieldMeta]:
     f("hot_window_seconds", "Тривалість гарячого вікна",
       "Тривалість вікна для уточнення",
       "timing", "float", min_val=1.0, max_val=30.0, step=0.5, suffix="s")
-    f("followup_window_seconds", "Вікно продовження",
-      "Скільки секунд після відповіді Джарвіс слухає продовження без слова-активатора (0 — вимкнено)",
-      "timing", "float", min_val=0.0, max_val=120.0, step=1.0, suffix="s")
     f("transcript_buffer_duration_sec", "Буфер транскрипту",
       "Тривалість історії транскрипту для визначення наміру",
       "timing", "float", min_val=10, max_val=600, step=10, suffix="s")
@@ -359,6 +350,10 @@ def _build_field_metadata() -> List[FieldMeta]:
       "location", "bool")
 
     # --- Features ---
+    f("background_tasks_enabled", "Фонові задачі",
+      "Увімкнути фонову роботу та Центр задач. Використовує додаткові ресурси системи. "
+      "Щоб застосувати зміни фонового виконання, перезапусти Jarvis.",
+      "features", "bool")
     f("web_search_enabled", "Пошук в інтернеті",
       "Увімкнути інструмент веб-пошуку",
       "features", "bool")
@@ -369,6 +364,15 @@ def _build_field_metadata() -> List[FieldMeta]:
     f("wikipedia_fallback_enabled", "Резерв Wikipedia",
       "Використовувати Wikipedia як джерело останнього шансу, коли інші "
       "пошуковики не спрацювали. Без ключа й акаунта, майже без передачі даних.",
+      "features", "bool")
+    f("document_search_enabled", "Локальний пошук документів",
+      "Пошук у текстових і Markdown-теках, які ти обереш",
+      "features", "bool")
+    f("document_search_paths", "Теки для пошуку документів",
+      "Теки, які Jarvis може читати для пошуку документів (лише файли .txt і .md)",
+      "features", "list")
+    f("low_power_mode", "Режим енергозбереження",
+      "Зменшує фонове перебування LLM у пам'яті та пропускає розігрів LLM під час запуску",
       "features", "bool")
     f("tune_enabled", "Стартова мелодія",
       "Програвати звук під час запуску",
@@ -441,7 +445,7 @@ class SettingsWindow(QDialog):
         self.setMinimumSize(780, 560)
         self.resize(840, 620)
         self._widgets: Dict[str, Any] = {}  # key -> widget
-        self._config_path = default_config_path()
+        self._config_path = get_config_path()
         self._current_config = _load_json(self._config_path)
         self._defaults = get_default_config()
         self._merged = {**self._defaults, **self._current_config}
@@ -597,27 +601,18 @@ class SettingsWindow(QDialog):
             w.setToolTip(fm.description)
             return w
 
-        if fm.field_type == "choice":
+        if fm.field_type in ("choice", "device"):
             w = QComboBox()
-            for val, display in (fm.choices or []):
+            choices = get_input_devices() if fm.field_type == "device" else (fm.choices or [])
+            for val, display in choices:
                 w.addItem(display, val)
-            # Set current value
             cur_str = str(current) if current is not None else ""
             idx = w.findData(cur_str)
-            if idx >= 0:
-                w.setCurrentIndex(idx)
-            w.setToolTip(fm.description)
-            return w
-
-        if fm.field_type == "device":
-            w = QComboBox()
-            devices = get_input_devices()
-            for val, display in devices:
-                w.addItem(display, val)
-            cur_str = str(current) if current not in (None, "") else ""
-            idx = w.findData(cur_str)
-            if idx >= 0:
-                w.setCurrentIndex(idx)
+            if idx < 0:
+                w.addItem(cur_str, cur_str)
+                idx = w.count() - 1
+                debug_log(f"preserving unlisted selection for {fm.key}", "settings")
+            w.setCurrentIndex(idx)
             w.setToolTip(fm.description)
             return w
 
@@ -1137,7 +1132,7 @@ class SettingsWindow(QDialog):
             config.pop("mcps", None)
 
         if _save_json(self._config_path, config):
-            debug_log("settings saved to config.json", "settings")
+            debug_log(f"settings saved to {self._config_path}", "settings")
             QMessageBox.information(
                 self, "✅ Збережено",
                 "Налаштування збережено. Перезапусти Jarvis, щоб зміни застосувалися."
@@ -1347,7 +1342,7 @@ class _MCPCatalogueDialog(QDialog):
         """Check if Node.js (npx) is available on the system."""
         try:
             from jarvis.tools.external.mcp_client import _resolve_command
-            _resolve_command("npx")
+            _resolve_command("npx", os.environ.get("PATH", ""))
             return True
         except (FileNotFoundError, Exception):
             return False

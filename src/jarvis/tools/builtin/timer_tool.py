@@ -218,14 +218,13 @@ class TimerTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Set countdown timers, list running timers, or cancel them. Use "
-            "for ANY timer request: 'set a timer for 10 minutes', 'нагадай "
-            "мені через 5 хвилин поставити таймер', 'cancel the pasta "
-            "timer', 'cancel all timers', 'what timers do I have running?'. "
-            "Pass action='set' with duration_seconds (number) and an "
-            "optional short label (e.g. 'pasta'); the model may also pass "
-            "the raw duration phrase via duration. Timers run in the "
-            "background and announce themselves when they finish."
+            "Таймери зворотного відліку: ставити, переглядати активні, скасовувати. "
+            "Використовуй для БУДЬ-ЯКИХ таймерів: 'постав таймер на 10 хвилин', "
+            "'нагадай мені через 5 хвилин', 'скасуй таймер', 'які таймери активні'. "
+            "Передай action='set' з duration_seconds (число) і необов'язковою короткою "
+            "міткою (наприклад 'макарони'); сиру фразу тривалості можна передати "
+            "через duration. Таймери працюють у фоні й голосово повідомляють, "
+            "коли завершаться."
         )
 
     @property

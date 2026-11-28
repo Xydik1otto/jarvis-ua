@@ -6,6 +6,8 @@ Tests model size detection and prompt component selection.
 
 import pytest
 
+pytestmark = pytest.mark.unit
+
 
 class TestModelSizeDetection:
     """Tests for detect_model_size function."""
@@ -15,12 +17,20 @@ class TestModelSizeDetection:
         ("gemma4", True),
         ("gemma4:e2b", True),
         ("gemma4:e4b", True),
+        ("google/gemma-4-e2b", True),  # OpenAI-compatible format — 2B
+        ("google/gemma-4-12b-qat", False),  # 12B > threshold — LARGE despite gemma-4 family
+        ("qwen3.5:0.8b", True),  # Sub-1B decimal
+        ("qwen3.5:0.5b", True),  # Sub-1B decimal
         ("llama3.2:3b", True),
         ("llama3.2:1b", True),
         ("mistral:7b", True),
         ("gemma:7b", True),
         ("phi3:3b", True),
         ("qwen2:7b", True),
+        # Decimal sizes (caught by regex, would be missed by hardcoded patterns)
+        ("phi:2.7b", True),
+        ("tinyllama:1.1b", True),
+        ("deepseek-coder:1.3b", True),
         # Various separators
         ("model-3b-instruct", True),
         ("model_1b_chat", True),
@@ -30,7 +40,9 @@ class TestModelSizeDetection:
         ("qwen2.5:14b", False),
         ("gemma2:27b", False),
         ("llama3:70b", False),
-        ("mixtral:8x7b", False),  # 8x7b is effectively large
+        ("mixtral:8x7b", False),  # 8x7b is MoE — large total params
+        ("dolphin-mixtral:8x7b-v2.6", False),  # MoE with version suffix
+        ("qwq:32b", False),  # Large dense model
         # Edge cases
         (None, False),  # None defaults to LARGE
         ("", False),    # Empty defaults to LARGE
@@ -53,7 +65,7 @@ class TestPromptComponents:
     def test_small_model_has_tool_constraints(self):
         """Small models get explicit tool constraints covering every rule.
 
-        Constraints are phrased language-agnostically (per CLAUDE.md: no
+        Constraints are phrased language-agnostically (per AGENTS.md: no
         hardcoded English greetings / English unit names / etc.), so we
         assert against BEHAVIOURAL sections, not specific tokens in one
         language.
@@ -75,7 +87,7 @@ class TestPromptComponents:
 
     def test_large_model_has_tool_constraints(self):
         """Large models also get constraints — a shorter restatement of the
-        named-entity and auto-derive rules. gpt-oss:20b and similar
+        named-entity and auto-derive rules. qwen3.8:27b and similar
         confabulate specifics and occasionally ask for tool args the tool
         already auto-derives, so the large variant is not a no-op."""
         from jarvis.reply.prompts import get_system_prompts, ModelSize
@@ -87,15 +99,29 @@ class TestPromptComponents:
         assert "невідомі іменовані сутності" in text
         assert "аргументи, які інструмент виводить сам" in text
 
+    def test_small_model_tool_constraints_has_weather_section(self):
+        """Small model constraints include a weather-specific rule that covers
+        statements, questions, and contextual remarks about weather."""
+        from jarvis.reply.prompts import get_system_prompts, ModelSize
+
+        prompts = get_system_prompts(ModelSize.SMALL)
+        text = prompts.tool_constraints.lower()
+
+        assert "погода й поточні умови" in text
+        # Must command calling getWeather for weather topics
+        assert "викликай getweather" in text or "getweather" in text
+        # Must not allow generic pleasantries before tool call
+        assert "спостереження" in text or "думка" in text
+
     def test_small_model_balanced_incentives(self):
-        """Small models get balanced tool incentives - use tools but not for greetings."""
+        """Small models get forceful tool incentives - must call tools, exceptions only for greetings."""
         from jarvis.reply.prompts import get_system_prompts, ModelSize
 
         prompts = get_system_prompts(ModelSize.SMALL)
 
-        # Should encourage tool use for legitimate cases
+        # Should command tool use for legitimate cases
         assert "використовуй інструменти" in prompts.tool_incentives.lower()
-        # But mention greetings specifically
+        # But mention greetings specifically as an exception
         assert "привітань" in prompts.tool_incentives.lower()
 
     def test_large_model_proactive_incentives(self):
@@ -174,7 +200,7 @@ class TestPromptLanguageAgnosticism:
     def test_greeting_rule_is_language_agnostic(self):
         """Greeting handling must NOT list language-specific greeting tokens.
 
-        CLAUDE.md forbids hardcoded language patterns — the assistant
+        AGENTS.md forbids hardcoded language patterns — the assistant
         supports arbitrary languages, and listing 'hello' / 'ni hao' /
         'bonjour' both biases the model toward those languages and gives a
         false sense of coverage. The new rule describes the SEMANTIC
@@ -199,6 +225,20 @@ class TestPromptLanguageAgnosticism:
 
         # The language-agnostic phrasing must be present.
         assert "будь-якою мовою" in constraints
+
+    def test_greeting_constraint_is_narrow(self):
+        """Greeting constraint is narrowly scoped, not overly restrictive."""
+        from jarvis.reply.prompts import get_system_prompts, ModelSize
+
+        prompts = get_system_prompts(ModelSize.SMALL)
+        constraints = prompts.tool_constraints.lower()
+
+        # Should mention greetings specifically
+        assert "привітан" in constraints
+        # Should NOT have overly broad restrictions like "ONLY use tools when explicitly asked"
+        # (This would hurt legitimate tool use for news, weather, etc.)
+        assert "only when explicitly" not in constraints
+        assert "лише коли явно" not in constraints
 
 
 class TestGroundingAndRecallRules:
@@ -245,17 +285,3 @@ class TestGroundingAndRecallRules:
             prompt_list = get_system_prompts(size).to_list()
             assert "[context" in prompt_list[0].lower()
             assert "обіцянкою" in prompt_list[1].lower()
-
-    def test_greeting_constraint_is_narrow(self):
-        """Greeting constraint is narrowly scoped, not overly restrictive."""
-        from jarvis.reply.prompts import get_system_prompts, ModelSize
-
-        prompts = get_system_prompts(ModelSize.SMALL)
-        constraints = prompts.tool_constraints.lower()
-
-        # Should mention greetings specifically
-        assert "привітан" in constraints
-        # Should NOT have overly broad restrictions like "ONLY use tools when explicitly asked"
-        # (This would hurt legitimate tool use for news, weather, etc.)
-        assert "only when explicitly" not in constraints
-        assert "лише коли явно" not in constraints

@@ -203,7 +203,7 @@ def test_tool_list_notes_empty(tmp_path):
 def test_tool_delete_note(tmp_path):
     tool = _tool(tmp_path)
     res = tool.run({"action": "add_note", "text": "зайва"}, _ctx())
-    note_id = res.data["note"]["id"]
+    note_id = res.result_metadata["note"]["id"]
     res = tool.run({"action": "delete_note", "note_id": note_id}, _ctx())
     assert res.success is True
     assert tool.run({"action": "list_notes"}, _ctx()).reply_text.count("зайва") == 0
@@ -223,7 +223,7 @@ def test_tool_add_and_list_todos(tmp_path):
 def test_tool_complete_todo(tmp_path):
     tool = _tool(tmp_path)
     res = tool.run({"action": "add_todo", "text": "задача"}, _ctx())
-    todo_id = res.data["todo"]["id"]
+    todo_id = res.result_metadata["todo"]["id"]
     res = tool.run({"action": "complete_todo", "todo_id": todo_id}, _ctx())
     assert res.success is True
     assert "[x]" in tool.run({"action": "list_todos"}, _ctx()).reply_text
@@ -242,7 +242,7 @@ def test_tool_add_and_list_shopping(tmp_path):
 def test_tool_remove_shopping(tmp_path):
     tool = _tool(tmp_path)
     res = tool.run({"action": "add_shopping", "text": "молоко"}, _ctx())
-    item_id = res.data["item"]["id"]
+    item_id = res.result_metadata["item"]["id"]
     assert tool.run({"action": "remove_shopping", "item_id": item_id}, _ctx()).success is True
     assert tool.run({"action": "remove_shopping", "item_id": item_id}, _ctx()).success is False
 

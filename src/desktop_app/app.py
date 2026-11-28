@@ -15,6 +15,9 @@ import time
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 os.environ.setdefault('MKL_NUM_THREADS', '1')
 os.environ.setdefault('OMP_NUM_THREADS', '1')
+# Hugging Face uses this non-terminal mode to emit actual byte progress.
+# Set it before importing tqdm, including in the inherited daemon environment.
+os.environ.setdefault('TQDM_POSITION', '-1')
 
 # Suppress pkg_resources deprecation warning from webrtcvad
 import warnings
@@ -32,14 +35,16 @@ import traceback
 import atexit
 import webbrowser
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from desktop_app.cuda_recovery import CudaRecoveryAction
-from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QMainWindow, QTextEdit, QVBoxLayout, QHBoxLayout, QWidget, QLabel, QDialog, QPushButton
-from PyQt6.QtGui import QIcon, QAction, QFont, QTextCursor
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QMainWindow, QTextEdit, QVBoxLayout, QHBoxLayout, QWidget, QLabel, QDialog, QPushButton, QProgressBar, QScrollArea, QFrame
+from PyQt6.QtGui import QIcon, QAction, QFont, QTextCursor, QTextCharFormat, QColor
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject, QThread, QUrl
+from desktop_app.qt_worker import KeepAliveWorker
 
 # Global lock file handle (must remain open for the lock to persist)
 _lock_file_handle = None
@@ -59,13 +64,337 @@ except ImportError:
     QWebEngineView = None
 
 from jarvis.debug import debug_log
-from jarvis.config import default_config_path, _default_db_path, SUPPORTED_CHAT_MODELS, get_supported_model_ids
+from jarvis.utils.console import configure_utf8_streams
+from jarvis.llm.model_names import missing_ollama_models
+from jarvis.config import get_config_path, _default_db_path, get_model_recommendations, Settings
 from desktop_app.diary_dialog import DiaryUpdateDialog
-from desktop_app.themes import JARVIS_THEME_STYLESHEET
+from desktop_app.themes import JARVIS_THEME_STYLESHEET, COLORS, apply_theme
+from desktop_app.log_output import LogStream, clean_log, parse_progress
 from desktop_app.face_widget import FaceWindow
 
 
 _LOG_SEPARATOR = "─" * 50
+
+
+@dataclass
+class OllamaRuntimeOwnership:
+    """Tracks whether this desktop session launched the local Ollama runtime."""
+
+    started_by_jarvis: bool = False
+    launch_method: str = ""
+    process: Optional[subprocess.Popen] = None
+    stopped: bool = False
+
+
+@dataclass(frozen=True)
+class RuntimeStatusSnapshot:
+    """Current desktop runtime state shown in the tray diagnostics dialog."""
+
+    daemon_state: str
+    daemon_mode: str
+    daemon_pid: Optional[int]
+    ollama_needed: bool
+    ollama_running: bool
+    ollama_version: Optional[str]
+    ollama_owner: str
+    ollama_launch_method: str
+    low_power_mode: bool
+    llm_provider: str
+    chat_model: str
+    embedding_provider: str
+    embedding_model: str
+    mcp_count: int
+
+
+class RuntimeStatusSignals(QObject):
+    """Carries a collected runtime snapshot back to the GUI thread."""
+
+    ready = pyqtSignal(object)
+
+
+def _should_emit_as_log(line: str) -> bool:
+    """Whether a daemon output line belongs in the general log viewer.
+
+    Chat and voice-control IPC are excluded. The daemon supplies separate
+    redacted query and scrubbed reply activity lines for chat. Diary IPC
+    carries progress and token deltas for the log window.
+    """
+    from jarvis.daemon import CHAT_IPC_PREFIX, VOICE_STATUS_IPC_PREFIX
+
+    from jarvis.tasks import TASK_EVENT_PREFIX
+    return not line.startswith((CHAT_IPC_PREFIX, VOICE_STATUS_IPC_PREFIX, TASK_EVENT_PREFIX))
+
+
+def _background_tasks_enabled() -> bool:
+    """Read the shared task opt-in; unavailable settings do not enable work."""
+    try:
+        from jarvis.config import load_settings
+        return load_settings().background_tasks_enabled
+    except Exception as exc:
+        debug_log(f"task feature settings unavailable ({type(exc).__name__})", "desktop")
+        return False
+
+
+def _collect_runtime_status_snapshot(
+    *,
+    is_listening: bool,
+    is_bundled: bool,
+    daemon_process,
+    daemon_thread,
+    ollama_runtime_ownership: Optional[OllamaRuntimeOwnership],
+    settings_loader=None,
+    ollama_checker=None,
+) -> RuntimeStatusSnapshot:
+    """Collect runtime status without mutating desktop or daemon state."""
+    if settings_loader is None:
+        from jarvis.config import load_settings as settings_loader
+    if ollama_checker is None:
+        from desktop_app.setup_wizard import check_ollama_server as ollama_checker
+
+    cfg = None
+    try:
+        cfg = settings_loader()
+        ollama_needed, _chat_on_ollama = _ollama_runtime_flags(cfg)
+    except Exception as exc:
+        debug_log(f"runtime status config load failed: {exc}", "desktop")
+        ollama_needed = True
+
+    try:
+        ollama_running, ollama_version = ollama_checker()
+    except Exception as exc:
+        debug_log(f"runtime status Ollama check failed: {exc}", "desktop")
+        ollama_running, ollama_version = False, None
+
+    daemon_pid = None
+    if is_listening:
+        if daemon_process is not None:
+            daemon_pid = getattr(daemon_process, "pid", None)
+        elif is_bundled and daemon_thread is not None:
+            daemon_pid = os.getpid()
+
+    ownership = ollama_runtime_ownership or OllamaRuntimeOwnership()
+    if ownership.started_by_jarvis and not ownership.stopped:
+        ollama_owner = "Jarvis"
+    elif ollama_running:
+        ollama_owner = "External"
+    else:
+        ollama_owner = "None"
+
+    llm_provider = "unknown"
+    chat_model = "unknown"
+    embedding_provider = "unknown"
+    embedding_model = "unknown"
+    low_power_mode = False
+    mcp_count = 0
+    if cfg is not None:
+        llm_provider = str(getattr(cfg, "llm_provider", "") or "unknown")
+        chat_model = str(getattr(cfg, "llm_chat_model", "") or "unknown")
+        embedding_provider = str(
+            getattr(cfg, "embedding_provider", "") or llm_provider or "unknown"
+        )
+        embedding_model = str(getattr(cfg, "embedding_model", "") or "unknown")
+        low_power_mode = getattr(cfg, "low_power_mode", False) is True
+        mcps = getattr(cfg, "mcps", {}) or {}
+        mcp_count = len(mcps) if isinstance(mcps, dict) else 0
+
+    return RuntimeStatusSnapshot(
+        daemon_state="Listening" if is_listening else "Stopped",
+        daemon_mode="bundled" if is_bundled else "subprocess",
+        daemon_pid=daemon_pid,
+        ollama_needed=ollama_needed,
+        ollama_running=ollama_running,
+        ollama_version=ollama_version,
+        ollama_owner=ollama_owner,
+        ollama_launch_method=ownership.launch_method or "n/a",
+        low_power_mode=low_power_mode,
+        llm_provider=llm_provider,
+        chat_model=chat_model,
+        embedding_provider=embedding_provider,
+        embedding_model=embedding_model,
+        mcp_count=mcp_count,
+    )
+
+
+def _runtime_status_rows(snapshot: RuntimeStatusSnapshot) -> list[tuple[str, str, str]]:
+    """Return ``(section, key, value)`` rows for the runtime status dialog.
+
+    Sections keep the emoji headers of the original text format so the
+    dialog and the (test-pinned) ``_format_runtime_status`` text stay in
+    sync from one source of truth.
+    """
+    pid = str(snapshot.daemon_pid) if snapshot.daemon_pid is not None else "немає"
+    ollama_running = (
+        f"Так ({snapshot.ollama_version})"
+        if snapshot.ollama_running and snapshot.ollama_version
+        else "Так"
+        if snapshot.ollama_running
+        else "Ні"
+    )
+    return [
+        ("🎙️ Асистент", "Стан", snapshot.daemon_state),
+        ("🎙️ Асистент", "Режим", snapshot.daemon_mode),
+        ("🎙️ Асистент", "PID", pid),
+        ("🎙️ Асистент", "Режим енергозбереження", "Увімк." if snapshot.low_power_mode else "Вимк."),
+        ("🦙 Ollama", "Потрібен", "Так" if snapshot.ollama_needed else "Ні"),
+        ("🦙 Ollama", "Працює", ollama_running),
+        ("🦙 Ollama", "Власник", snapshot.ollama_owner),
+        ("🦙 Ollama", "Спосіб запуску", snapshot.ollama_launch_method),
+        ("🧠 Моделі", "Постачальник", snapshot.llm_provider),
+        ("🧠 Моделі", "Чат", snapshot.chat_model),
+        (
+            "🧠 Моделі",
+            "Embeddings",
+            f"{snapshot.embedding_provider} / {snapshot.embedding_model}",
+        ),
+        ("🔌 MCP", "Налаштовані сервери", str(snapshot.mcp_count)),
+    ]
+
+
+def _format_runtime_status(snapshot: RuntimeStatusSnapshot) -> str:
+    """Format a runtime status snapshot for the tray diagnostics dialog."""
+    lines: list[str] = ["🩺 Статус системи", ""]
+    current_section = None
+    for section, key, value in _runtime_status_rows(snapshot):
+        if section != current_section:
+            if current_section is not None:
+                lines.append("")
+            lines.append(section)
+            current_section = section
+        lines.append(f"  {key}: {value}")
+    return "\n".join(lines)
+
+
+class RuntimeStatusDialog(QDialog):
+    """Themed diagnostic summary of Jarvis' active runtime.
+
+    Renders the collected snapshot as a structured dialog: emoji section
+    headers, aligned key/value rows (secondary-colour keys, monospace
+    values), and a Close button. Snapshot collection stays on the worker
+    thread; this dialog only renders the data it is handed.
+    """
+
+    def __init__(self, snapshot: RuntimeStatusSnapshot, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Статус системи")
+        self.setStyleSheet(JARVIS_THEME_STYLESHEET)
+        self.setMinimumWidth(380)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(4)
+
+        title = QLabel("🩺 Статус системи")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        layout.addSpacing(6)
+
+        current_section = None
+        for section, key, value in _runtime_status_rows(snapshot):
+            if section != current_section:
+                if current_section is not None:
+                    layout.addSpacing(8)
+                header = QLabel(section)
+                header.setStyleSheet(
+                    "color: #fbbf24; font-weight: bold; font-size: 13px;"
+                )
+                layout.addWidget(header)
+                current_section = section
+            row = QHBoxLayout()
+            key_label = QLabel(key)
+            key_label.setStyleSheet("color: #a1a1aa; font-size: 13px;")
+            value_label = QLabel(value)
+            value_label.setStyleSheet(
+                "color: #f4f4f5; font-size: 13px;"
+                " font-family: 'SF Mono', 'Menlo', monospace;"
+            )
+            value_label.setWordWrap(True)
+            row.addWidget(key_label)
+            row.addStretch(1)
+            row.addWidget(value_label)
+            layout.addLayout(row)
+
+        layout.addSpacing(12)
+        close_btn = QPushButton("Закрити")
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        button_row.addWidget(close_btn)
+        layout.addLayout(button_row)
+
+
+def _stop_owned_ollama_runtime(
+    ownership: Optional[OllamaRuntimeOwnership],
+    *,
+    timeout_sec: float = 5.0,
+    command_runner=subprocess.run,
+) -> bool:
+    """Stop Ollama only when this desktop session launched it.
+
+    Returns True when a stop command was sent, False when there was no owned
+    runtime to stop. This is intentionally conservative: a pre-existing
+    user-managed Ollama process is left alone.
+    """
+    if (
+        ownership is None
+        or not ownership.started_by_jarvis
+        or ownership.stopped
+    ):
+        return False
+
+    stopped = False
+    process = ownership.process
+
+    if ownership.launch_method == "macos_app" and sys.platform == "darwin":
+        try:
+            result = command_runner(
+                ["osascript", "-e", 'tell application "Ollama" to quit'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_sec,
+                check=False,
+            )
+            stopped = True
+            if getattr(result, "returncode", 0) != 0:
+                debug_log("Ollama AppleScript quit failed, falling back to TERM", "desktop")
+                command_runner(
+                    ["pkill", "-TERM", "-x", "Ollama"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                command_runner(
+                    [
+                        "pkill",
+                        "-TERM",
+                        "-f",
+                        "/Applications/Ollama.app/Contents/Resources/ollama serve",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+        except Exception as exc:
+            debug_log(f"failed to stop owned Ollama.app runtime: {exc}", "desktop")
+    elif process is not None:
+        try:
+            if process.poll() is None:
+                process.terminate()
+                stopped = True
+                try:
+                    process.wait(timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=timeout_sec)
+        except Exception as exc:
+            debug_log(f"failed to stop owned Ollama serve process: {exc}", "desktop")
+
+    ownership.stopped = stopped
+    if stopped:
+        debug_log("owned Ollama runtime stopped", "desktop")
+    return stopped
 
 
 def _trim_extension_modules(logs: str) -> str:
@@ -258,6 +587,106 @@ def get_crash_paths() -> tuple[Path, Path, Path]:
     return crash_log, crash_marker, previous_crash
 
 
+def collect_macos_crash_report(
+    crash_log_path: Path,
+    diagnostics_dir: Optional[Path] = None,
+    max_frames: int = 20,
+) -> Optional[str]:
+    """Collect the macOS native crash report (``.ips``) for a crashed
+    session, if one exists.
+
+    "Fatal Python error: Aborted" crashes are C-level aborts whose native
+    stack faulthandler cannot capture (it only dumps Python frames). The
+    OS still writes a full report to ``~/Library/Logs/DiagnosticReports/``;
+    surfacing its exception type and top native frames alongside the Python
+    dump makes these crashes diagnosable (#584/#575/#576).
+
+    Returns a short human-readable excerpt (exception type, termination
+    indicator, process name and the top native frames of the crashed
+    thread), or ``None`` when no report applies: non-macOS platform,
+    missing/empty diagnostics directory, no report newer than the crash
+    log, or unparseable content.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        if diagnostics_dir is None:
+            diagnostics_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+        if not diagnostics_dir.is_dir():
+            return None
+
+        app_name = "Jarvis"
+        since = crash_log_path.stat().st_mtime if crash_log_path.exists() else 0.0
+
+        candidates = []
+        for report in diagnostics_dir.glob(f"{app_name}-*.ips"):
+            try:
+                modified = report.stat().st_mtime
+                if modified >= since:
+                    candidates.append((modified, report))
+            except OSError:
+                continue
+        if not candidates:
+            return None
+        import json as _json
+        data = None
+        for _, newest in sorted(candidates, key=lambda item: item[0], reverse=True):
+            try:
+                raw_text = newest.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            # Reports contain a metadata line followed by a JSON payload;
+            # the payload can be compact or pretty-printed.
+            lines = raw_text.splitlines()
+            payloads = [raw_text]
+            if lines:
+                payloads.extend(("\n".join(lines[1:]), lines[-1]))
+            for payload in payloads:
+                try:
+                    parsed = _json.loads(payload)
+                except ValueError:
+                    continue
+                if (isinstance(parsed, dict)
+                        and isinstance(parsed.get("threads"), list)
+                        and parsed["threads"]
+                        and all(isinstance(thread, dict) for thread in parsed["threads"])):
+                    data = parsed
+                    break
+            if data is not None:
+                break
+        if data is None:
+            return None
+
+        parts = [f"🧵 Native crash report: {newest.name}"]
+        exc = data.get("exception") or {}
+        if exc.get("type"):
+            parts.append(f"  Exception: {exc['type']}")
+        term = data.get("termination") or {}
+        if term.get("indicator"):
+            parts.append(f"  Termination: {term['indicator']}")
+
+        crashed = None
+        for thread in data.get("threads") or []:
+            if thread.get("triggered"):
+                crashed = thread
+                break
+        if crashed is None and data.get("threads"):
+            crashed = data["threads"][0]
+        frames = (crashed or {}).get("frames") or []
+        if frames:
+            parts.append("  Native frames (crashed thread):")
+            for frame in frames[:max_frames]:
+                # ``symbol`` is the demangled name; ``symbolLocation`` is a
+                # byte offset — never fall back to it for display.
+                symbol = frame.get("symbol")
+                if not isinstance(symbol, str) or not symbol:
+                    symbol = "?"
+                parts.append(f"    {symbol}")
+        return "\n".join(parts)
+    except Exception:
+        return None
+
+
 def check_previous_crash() -> Optional[str]:
     """
     Check if previous session crashed and return crash details if so.
@@ -279,8 +708,14 @@ def check_previous_crash() -> Optional[str]:
                 # Only report if there's actual crash info (faulthandler output or errors)
                 if 'Fatal' in content or 'Error' in content or 'Traceback' in content:
                     crash_content = content
+                    # On macOS, append the native .ips stack so the crash
+                    # dialog and report-issue body carry the C-level abort
+                    # source faulthandler cannot show.
+                    native = collect_macos_crash_report(crash_log)
+                    if native:
+                        crash_content += f"\n{native}\n"
                     # Save to previous_crash for reference
-                    previous_crash.write_text(content, encoding='utf-8')
+                    previous_crash.write_text(crash_content, encoding='utf-8')
 
             return crash_content
 
@@ -338,21 +773,21 @@ def show_crash_report_dialog(crash_content: str) -> None:
                 layout.setSpacing(16)
 
                 # Header
-                header = QLabel("😵 Jarvis crashed in the previous session")
+                header = QLabel("😵 Jarvis зазнав збою в минулому сеансі")
                 header.setStyleSheet("font-size: 18px; font-weight: bold; color: #f87171;")
                 layout.addWidget(header)
 
                 # Description
                 desc = QLabel(
-                    "Would you like to report this crash? This helps us fix bugs faster.\n"
-                    "The report will open as a GitHub issue (you can review before submitting)."
+                    "Хочеш повідомити про цей збій? Це допомагає швидше виправляти вади.\n"
+                    "Звіт відкриється як задача на GitHub (можеш переглянути його перед надсилання)."
                 )
                 desc.setWordWrap(True)
                 desc.setStyleSheet("color: #a1a1aa;")
                 layout.addWidget(desc)
 
                 # Crash log preview
-                preview_label = QLabel("📋 Crash details (will be included in report):")
+                preview_label = QLabel("📋 Деталі збою (будуть у звіті):")
                 preview_label.setStyleSheet("color: #71717a; margin-top: 8px;")
                 layout.addWidget(preview_label)
 
@@ -374,7 +809,7 @@ def show_crash_report_dialog(crash_content: str) -> None:
 
                 # Privacy note
                 privacy = QLabel(
-                    "ℹ️ No personal data is collected. You control what's submitted via GitHub."
+                    "ℹ️ Персональні дані не збираються. Ти сам вирішуєш, що надсилати на GitHub."
                 )
                 privacy.setStyleSheet("color: #71717a; font-size: 11px;")
                 layout.addWidget(privacy)
@@ -383,7 +818,7 @@ def show_crash_report_dialog(crash_content: str) -> None:
                 btn_layout = QHBoxLayout()
                 btn_layout.addStretch()
 
-                dismiss_btn = QPushButton("Dismiss")
+                dismiss_btn = QPushButton("Закрити")
                 dismiss_btn.setStyleSheet("""
                     QPushButton {
                         background-color: #27272a;
@@ -399,7 +834,7 @@ def show_crash_report_dialog(crash_content: str) -> None:
                 dismiss_btn.clicked.connect(self.reject)
                 btn_layout.addWidget(dismiss_btn)
 
-                report_btn = QPushButton("📝 Report on GitHub")
+                report_btn = QPushButton("📝 Повідомити на GitHub")
                 report_btn.setStyleSheet("""
                     QPushButton {
                         background-color: #2563eb;
@@ -470,129 +905,95 @@ def show_crash_report_dialog(crash_content: str) -> None:
         debug_log(f"failed to show crash report dialog: {e}", "desktop")
 
 
-def check_model_support() -> Optional[str]:
-    """
-    Check if the configured chat model is officially supported.
+def _model_role_selections(settings: Settings) -> tuple[tuple[str, str, str], ...]:
+    """Resolved role, provider and model triples used by both advice and display."""
+    return (
+        ("Chat", settings.llm_provider, settings.llm_chat_model),
+        ("Fast", settings.llm_provider, settings.fast_model),
+        ("Embedding", settings.embedding_provider or settings.llm_provider,
+         settings.embedding_model),
+    )
 
-    Returns the model name if unsupported, None if supported.
-    """
+
+def check_model_support(settings: Settings) -> dict[str, str]:
+    """Return selections outside their provider's role recommendation names."""
+    unlisted = {}
+    for role, provider, model in _model_role_selections(settings):
+        recommended = get_model_recommendations(provider)[role]
+        is_unlisted = (
+            bool(missing_ollama_models([model], recommended))
+            if provider == "ollama" else model not in recommended
+        )
+        if is_unlisted:
+            unlisted[role] = model
+    return unlisted
+
+
+class UnsupportedModelDialog(QDialog):
+    """Optional recommendation advice with an explicit setup action."""
+
+    def __init__(self, models: dict[str, str], settings: Settings):
+        super().__init__()
+        self.open_wizard = False
+        self.setWindowTitle("Рекомендації щодо моделей")
+        self.setMinimumWidth(500)
+        self.setStyleSheet(JARVIS_THEME_STYLESHEET)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+        layout.setContentsMargins(24, 24, 24, 24)
+        header = QLabel("Твої моделі не входять до рекомендованого списку Jarvis")
+        header.setWordWrap(True)
+        layout.addWidget(header)
+        lines = [
+            "Можеш лишитися на цих моделях або відкрити майстер налаштування і обрати рекомендовані.",
+            "",
+        ]
+        providers = {role: provider for role, provider, _ in _model_role_selections(settings)}
+        for role, model in models.items():
+            recommended = get_model_recommendations(providers[role])[role]
+            role_labels = {"Chat": "Чат", "Fast": "Швидка", "Embedding": "Ембедінги"}
+            lines.extend((f"{role_labels[role]}: {model}",
+                          f"Рекомендовано: {', '.join(recommended)}", ""))
+        if any(providers[role] == "openai_compatible" for role in models):
+            lines.append("Зовнішні сервери можуть використовувати власні назви моделей. Збіг назви "
+                         "не перевіряє ані модель, ані її сумісність. Скористайся кнопкою "
+                         "«Підключити й завантажити моделі» в майстрі налаштування, "
+                         "щоб перевірити моделі та можливості свого сервера.")
+        description = QLabel("\n".join(lines))
+        description.setTextFormat(Qt.TextFormat.PlainText)
+        description.setWordWrap(True)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        margins = layout.contentsMargins()
+        usable_width = (self.minimumWidth() - margins.left() - margins.right()
+                        - scroll.verticalScrollBar().sizeHint().width())
+        description.setMinimumSize(usable_width, description.heightForWidth(usable_width))
+        scroll.setWidget(description)
+        layout.addWidget(scroll)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        keep = QPushButton("Все одно продовжити")
+        keep.clicked.connect(self.accept)
+        buttons.addWidget(keep)
+        setup = QPushButton("🔧 Відкрити майстер налаштування")
+        setup.clicked.connect(self._open_wizard)
+        buttons.addWidget(setup)
+        layout.addLayout(buttons)
+
+    def _open_wizard(self):
+        self.open_wizard = True
+        self.accept()
+
+
+def show_unsupported_model_dialog(models: dict[str, str], settings: Settings) -> bool:
+    """Return whether the user chose setup; advice never changes settings."""
     try:
-        from jarvis.config import load_config, DEFAULT_CHAT_MODEL
-        config = load_config()
-        model = config.get("ollama_chat_model", DEFAULT_CHAT_MODEL)
-
-        # Normalize model name (remove tag if it matches base)
-        base_model = model.split(":")[0] if ":" in model else model
-
-        # Check against supported models (also check base name)
-        supported_ids = get_supported_model_ids()
-        for supported in supported_ids:
-            supported_base = supported.split(":")[0]
-            if model == supported or base_model == supported_base:
-                return None
-
-        return model
-    except Exception:
-        return None
-
-
-def show_unsupported_model_dialog(model_name: str) -> bool:
-    """
-    Show a dialog warning about unsupported model.
-
-    Args:
-        model_name: The name of the unsupported model.
-
-    Returns:
-        True if user wants to open setup wizard, False to continue anyway.
-    """
-    try:
-        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton
-
-        class UnsupportedModelDialog(QDialog):
-            def __init__(self, model: str):
-                super().__init__()
-                self.model = model
-                self.open_wizard = False
-                self.setWindowTitle("⚠️ Непідтримувана модель")
-                self.setMinimumWidth(500)
-                self.setStyleSheet(JARVIS_THEME_STYLESHEET)
-                self._setup_ui()
-
-            def _setup_ui(self):
-                layout = QVBoxLayout(self)
-                layout.setSpacing(16)
-                layout.setContentsMargins(24, 24, 24, 24)
-
-                # Header
-                header = QLabel("⚠️ Using Unofficial Model")
-                header.setStyleSheet("font-size: 18px; font-weight: bold; color: #fbbf24;")
-                layout.addWidget(header)
-
-                # Description
-                supported_list = ", ".join(sorted(SUPPORTED_CHAT_MODELS))
-                desc = QLabel(
-                    f"You're using <b>{self.model}</b> which hasn't been tested with Jarvis.\n\n"
-                    f"Officially supported models: <b>{supported_list}</b>\n\n"
-                    "Other models may work but could have issues with tool calling, "
-                    "response formatting, or performance."
-                )
-                desc.setWordWrap(True)
-                desc.setStyleSheet("color: #a1a1aa; line-height: 1.5;")
-                desc.setTextFormat(desc.textFormat().RichText)
-                layout.addWidget(desc)
-
-                layout.addSpacing(8)
-
-                # Buttons
-                btn_layout = QHBoxLayout()
-                btn_layout.addStretch()
-
-                continue_btn = QPushButton("Continue Anyway")
-                continue_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #27272a;
-                        color: #a1a1aa;
-                        border: none;
-                        padding: 10px 20px;
-                        border-radius: 4px;
-                    }
-                    QPushButton:hover {
-                        background-color: #3f3f46;
-                    }
-                """)
-                continue_btn.clicked.connect(self.accept)
-                btn_layout.addWidget(continue_btn)
-
-                wizard_btn = QPushButton("🔧 Open Setup Wizard")
-                wizard_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #2563eb;
-                        color: white;
-                        border: none;
-                        padding: 10px 20px;
-                        border-radius: 4px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #3b82f6;
-                    }
-                """)
-                wizard_btn.clicked.connect(self._open_wizard)
-                btn_layout.addWidget(wizard_btn)
-
-                layout.addLayout(btn_layout)
-
-            def _open_wizard(self):
-                self.open_wizard = True
-                self.accept()
-
-        dialog = UnsupportedModelDialog(model_name)
+        dialog = UnsupportedModelDialog(models, settings)
         dialog.exec()
         return dialog.open_wizard
-
-    except Exception as e:
-        debug_log(f"failed to show unsupported model dialog: {e}", "desktop")
+    except Exception as exc:
+        debug_log(f"failed to show model recommendation dialog: {exc}", "desktop")
         return False
 
 
@@ -669,11 +1070,11 @@ def show_instance_conflict_dialog() -> bool:
     msg = QMessageBox()
     msg.setWindowTitle("Jarvis вже запущено")
     msg.setText("Інша копія Jarvis вже запущена.")
-    msg.setInformativeText("Would you like to close the existing instance and start a new one?")
+    msg.setInformativeText("Бажаєш закрити наявну копію та запустити нову?")
     msg.setIcon(QMessageBox.Icon.Question)
 
     # Add custom buttons
-    kill_btn = msg.addButton("Закрити наявну та запустити нову", QMessageBox.ButtonRole.AcceptRole)
+    kill_btn = msg.addButton("Закрити наявну && запустити нову", QMessageBox.ButtonRole.AcceptRole)
     exit_btn = msg.addButton("Вийти", QMessageBox.ButtonRole.RejectRole)
     msg.setDefaultButton(kill_btn)
 
@@ -757,6 +1158,16 @@ def acquire_single_instance_lock() -> bool:
 class LogSignals(QObject):
     """Signals for thread-safe log updates."""
     new_log = pyqtSignal(str)
+    voice_status = pyqtSignal(object, str)
+    task_event = pyqtSignal(str)
+
+    def dispatch_output(self, line: str) -> None:
+        """Separate task protocol frames from user-facing activity lines."""
+        from jarvis.tasks import TASK_EVENT_PREFIX
+        if line.startswith(TASK_EVENT_PREFIX):
+            self.task_event.emit(line)
+        else:
+            self.new_log.emit(line)
 
 
 class LogViewerWindow(QMainWindow):
@@ -794,7 +1205,7 @@ class LogViewerWindow(QMainWindow):
         title.setStyleSheet("font-size: 20px; font-weight: 600; color: #fbbf24;")
         title_layout.addWidget(title)
 
-        subtitle = QLabel("Real-time activity and debug output")
+        subtitle = QLabel("Хронологія активності · завантаження лишаються видимими над логом")
         subtitle.setObjectName("subtitle")
         title_layout.addWidget(subtitle)
 
@@ -802,7 +1213,7 @@ class LogViewerWindow(QMainWindow):
         header_row_layout.addStretch()
 
         # Clear button
-        clear_btn = QPushButton("🗑️ Clear")
+        clear_btn = QPushButton("🗑️ Очистити")
         clear_btn.setToolTip("Очистити всі логи")
         clear_btn.setStyleSheet("""
             QPushButton {
@@ -822,7 +1233,7 @@ class LogViewerWindow(QMainWindow):
         header_row_layout.addWidget(clear_btn)
 
         # Report button on the right
-        report_btn = QPushButton("🐛 Report Issue")
+        report_btn = QPushButton("🐛 Повідомити про ваду")
         report_btn.setToolTip("Повідомити про ваду на GitHub")
         report_btn.setStyleSheet("""
             QPushButton {
@@ -843,6 +1254,31 @@ class LogViewerWindow(QMainWindow):
 
         layout.addWidget(header_row)
 
+        self.download_card = QWidget()
+        self.download_card.setObjectName("download_card")
+        download_layout = QVBoxLayout(self.download_card)
+        download_layout.setContentsMargins(20, 16, 20, 16)
+        self.download_title = QLabel()
+        self.download_title.setObjectName("section_title")
+        self.download_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.download_title.setWordWrap(True)
+        self.download_detail = QLabel()
+        self.download_detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.download_detail.setWordWrap(True)
+        self.download_bar = QProgressBar()
+        download_layout.addWidget(self.download_title)
+        download_layout.addWidget(self.download_bar)
+        download_layout.addWidget(self.download_detail)
+        layout.addWidget(self.download_card)
+        self.download_card.hide()
+        self._downloads = {}
+        self._download_times = {}
+        self._last_progress_at = 0.0
+        self._progress_detail = ""
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(1000)
+        self._progress_timer.timeout.connect(self._refresh_download_status)
+
         # Create text display for logs with monospace font
         self.log_display = QTextEdit()
         self.log_display.setReadOnly(True)
@@ -852,81 +1288,147 @@ class LogViewerWindow(QMainWindow):
         layout.addWidget(self.log_display)
 
         # Initial message
-        self.append_log("🚀 Jarvis Log Viewer Ready\n" + _LOG_SEPARATOR + "\n\n")
+        self.append_log("📝 Activity log ready\n")
 
     def append_log(self, text: str) -> None:
-        """Append text to the log display."""
-        self.log_display.moveCursor(QTextCursor.MoveOperation.End)
-        self.log_display.insertPlainText(text)
-        self.log_display.moveCursor(QTextCursor.MoveOperation.End)
+        """Keep transfer updates in a card and important events in the timeline."""
+        for line in clean_log(text).replace('\r', '\n').splitlines():
+            if not line.strip():
+                continue
+            progress = parse_progress(line)
+            if progress:
+                previous = self._downloads.get(progress.name)
+                self._downloads[progress.name] = progress
+                self._download_times[progress.name] = time.monotonic()
+                if progress.percent == 100:
+                    if previous is None or previous.percent != 100:
+                        self._append_event(f"✅ Downloaded {progress.name} · {progress.detail}")
+                    # A small metadata file can finish while model weights are
+                    # still transferring on another Hub worker.
+                    progress = next((p for p in self._downloads.values() if p.percent != 100), progress)
+                elif previous is None or previous.percent == 100:
+                    self._append_event(f"📥 Downloading {progress.name}")
+                self.download_card.show()
+                self.download_title.setText(f"📥 {progress.name}")
+                self.download_bar.setFormat('%p%')
+                self.download_bar.setRange(0, 0 if progress.percent is None else 100)
+                if progress.percent is not None:
+                    self.download_bar.setValue(progress.percent)
+                self._progress_detail = progress.detail
+                self.download_detail.setText(progress.detail)
+                self._last_progress_at = self._download_times[progress.name]
+                if progress.percent != 100:
+                    self._progress_timer.start()
+                else:
+                    self._progress_timer.stop()
+                    self.download_card.hide()
+                continue
+            if line.startswith('📥 Checking Whisper model files'):
+                self._downloads.clear()
+                self._download_times.clear()
+                self.download_card.show()
+                self.download_title.setText('📥 Preparing Whisper model files')
+                self.download_bar.setRange(0, 0)
+                self.download_bar.setFormat('%p%')
+                self._progress_detail = 'Checking the local cache and model server'
+                self.download_detail.setText(self._progress_detail)
+                self._last_progress_at = time.monotonic()
+                self._progress_timer.start()
+            elif line.startswith('🎤 Loading Whisper into memory'):
+                self._progress_timer.stop()
+                self.download_card.show()
+                self.download_title.setText('🎤 Preparing speech recognition')
+                self.download_bar.setFormat('%p%')
+                self.download_bar.setRange(0, 0)
+                self._progress_detail = 'Model files ready · loading into memory and warming up'
+                self.download_detail.setText(self._progress_detail)
+            elif ('MLX Whisper' in line and 'ready (Apple Silicon GPU)' in line
+                  or line.strip() == '🎙️  Слухаю! Спробуй:'):
+                self._progress_timer.stop()
+                self.download_card.hide()
+            if any(message in line for message in (
+                'Download failed', 'Download error', 'Failed to initialise MLX Whisper',
+                'Daemon exited unexpectedly', 'Daemon stopped',
+            )):
+                self._progress_timer.stop()
+                self._downloads.clear()
+                self._download_times.clear()
+                if not self.download_card.isHidden():
+                    self.download_bar.setRange(0, 100)
+                    self.download_bar.setFormat('Interrupted')
+                    self.download_detail.setText(self._progress_detail + " · See details below")
+            self._append_event(line)
+
+    def _append_event(self, line):
+        cursor = self.log_display.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        style = QTextCharFormat()
+        style.setForeground(QColor(COLORS['text_muted']))
+        cursor.insertText(time.strftime('%H:%M:%S') + '  ', style)
+        colour = 'text_primary'
+        if '❌' in line or 'Traceback' in line:
+            colour = 'error_light'
+        elif '⚠' in line:
+            colour = 'warning_light'
+        elif line.lstrip().startswith(('✓', '✅')):
+            colour = 'success_light'
+        style.setForeground(QColor(COLORS[colour]))
+        cursor.insertText(line + '\n', style)
+        self.log_display.setTextCursor(cursor)
+        self.log_display.ensureCursorVisible()
+
+    def _refresh_download_status(self):
+        elapsed = int(time.monotonic() - self._last_progress_at)
+        if elapsed >= 15:
+            self.download_detail.setText(
+                self._progress_detail + f" · No new progress for {elapsed}s; waiting for the download server"
+            )
 
     def clear_logs(self) -> None:
         """Clear all logs."""
         self.log_display.clear()
-        self.append_log("🗑️ Logs Cleared\n" + _LOG_SEPARATOR + "\n\n")
+        self._downloads.clear()
+        self._download_times.clear()
+        self._progress_timer.stop()
+        self.download_card.hide()
+        self.append_log("🗑️ Logs cleared\n")
 
     def _report_issue(self) -> None:
-        """Open GitHub issue with redacted log contents."""
+        """Review a described, redacted report before opening GitHub."""
+        import platform
         from jarvis import get_version
-        from jarvis.utils.redact import _REDACTION_RULES
+        from jarvis.config import load_settings
+        from jarvis.utils.redact import scrub_secrets
+        from desktop_app.issue_report import IssueReportDialog
 
         try:
             version = get_version()
         except Exception:
-            version = "unknown"
-
-        # Get all log content and redact sensitive information (preserving line breaks)
+            version = ('unknown', 'unknown')
+        metadata = {'Platform': f'{sys.platform} ({platform.release()}, {platform.machine()})'}
+        try:
+            cfg = load_settings()
+            metadata.update({
+                'Configured provider': cfg.llm_provider,
+                'Configured chat model': cfg.llm_chat_model,
+                'Configured Whisper model': cfg.whisper_model,
+                'Configured Whisper backend': cfg.whisper_backend,
+                'Configured Whisper device': cfg.whisper_device,
+            })
+        except Exception as exc:
+            debug_log(f'Issue report settings unavailable: {type(exc).__name__}', 'desktop')
         log_content = self.log_display.toPlainText()
-        redacted_logs = log_content
-        for pattern, repl in _REDACTION_RULES:
-            redacted_logs = pattern.sub(repl, redacted_logs)
-
-        # Truncate if too long for URL (GitHub has ~8000 char limit for URLs)
-        # Keep init lines + recent tail (recent logs are most useful for debugging)
-        redacted_logs = _truncate_logs_for_report(redacted_logs, 5000)
-        # Escape backtick fences so log content can't break out of the code block
-        redacted_logs = redacted_logs.replace('```', '`` `')
-
-        title = "Bug Report"
-        body = f"""## Bug Report
-
-**Version:** {version}
-**Platform:** {sys.platform}
-
-### Description
-(Please describe what went wrong or what you expected to happen)
-
-
-
-### Steps to Reproduce
-1.
-2.
-3.
-
-<details>
-<summary>📋 Logs (click to expand)</summary>
-
-```
-{redacted_logs}
-```
-
-</details>
-
-### Additional Context
-(Any other relevant information)
-"""
-        params = urllib.parse.urlencode({
-            'title': title,
-            'body': body,
-            'labels': 'bug'
-        })
-        url = f"https://github.com/isair/jarvis/issues/new?{params}"
-
-        webbrowser.open(url)
+        if not self.download_card.isHidden():
+            percentage = f"{self.download_bar.value()}% · " if self.download_bar.maximum() else ''
+            log_content += f"\n{self.download_title.text()}: {percentage}{self.download_detail.text()}\n"
+        logs = _truncate_logs_for_report(scrub_secrets(log_content), 5000)
+        debug_log('Issue report composer opened for local review', 'desktop')
+        dialog = IssueReportDialog(logs, version=version, metadata=metadata, parent=self)
+        dialog.exec()
 
 
 class MemoryViewerWindow(QMainWindow):
-    """Window for viewing Jarvis memory using embedded web view."""
+    """Open local memory in an embedded view or the system browser."""
 
     MEMORY_VIEWER_PORT = 5050
 
@@ -954,57 +1456,24 @@ class MemoryViewerWindow(QMainWindow):
         is_macos_bundle = sys.platform == 'darwin' and getattr(sys, 'frozen', False)
         use_webengine = HAS_WEBENGINE and not is_macos_bundle
 
-        web_view_created = False
+        self.web_view = None
         if use_webengine:
-            # Use embedded web view - URL will be set in showEvent when window is shown
             try:
                 self.web_view = QWebEngineView()
                 layout.addWidget(self.web_view)
-                web_view_created = True
             except Exception as e:
                 debug_log(f"failed to create QWebEngineView: {e}", "desktop")
                 self.web_view = None
 
-        if not web_view_created:
-            # Fallback: show message and open in browser
-            self.web_view = None
-
-            fallback_container = QWidget()
-            fallback_layout = QVBoxLayout(fallback_container)
-            fallback_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-            icon_label = QLabel("🧠")
-            icon_label.setStyleSheet("font-size: 64px; background: transparent;")
-            icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            fallback_layout.addWidget(icon_label)
-
-            title_label = QLabel("Memory Viewer")
-            title_label.setStyleSheet("""
-                font-size: 24px;
-                font-weight: 600;
-                color: #fbbf24;
-                background: transparent;
-                margin-top: 16px;
-            """)
-            title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            fallback_layout.addWidget(title_label)
-
-            if is_macos_bundle:
-                fallback_message = "Opening in your default browser..."
-            else:
-                fallback_message = "PyQt6-WebEngine not installed.\nOpening in your default browser..."
-
-            message_label = QLabel(fallback_message)
-            message_label.setStyleSheet("""
-                font-size: 14px;
-                color: #71717a;
-                background: transparent;
-                margin-top: 8px;
-            """)
-            message_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            fallback_layout.addWidget(message_label)
-
-            layout.addWidget(fallback_container)
+    def open_viewer(self) -> None:
+        """Open the usable viewer surface and focus it when embedded."""
+        if self.web_view is None:
+            debug_log("opening memory viewer in the system browser", "desktop")
+            self._load_viewer()
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
 
     def start_server(self) -> bool:
         """Start the memory viewer Flask server."""
@@ -1185,8 +1654,8 @@ class MemoryViewerWindow(QMainWindow):
             self.server_thread = None
             self.is_server_running = False
 
-    def _show_error_page(self, message: str) -> None:
-        """Show an error page in the web view."""
+    def _show_viewer_error(self, message: str) -> None:
+        """Show useful opening feedback in the selected viewer surface."""
         if self.web_view:
             error_html = f"""
             <html>
@@ -1201,37 +1670,50 @@ class MemoryViewerWindow(QMainWindow):
             </style></head>
             <body><div class="error">
                 <div class="icon">⚠️</div>
-                <h1>Connection Failed</h1>
+                <h1>Не вдалося з'єднатися</h1>
                 <p>{message}</p>
             </div></body>
             </html>
             """
             self.web_view.setHtml(error_html)
+        else:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.warning(None, "🧠 Пам'ять Jarvis", message)
 
     def showEvent(self, event) -> None:
         """Called when window is shown."""
         super().showEvent(event)
 
+        self._load_viewer()
+
+    def _load_viewer(self) -> None:
+        """Start or reuse the local server and open its viewer."""
+        url = f"http://localhost:{self.MEMORY_VIEWER_PORT}"
         try:
             # Start server when window opens
             if self.start_server():
                 if self.web_view:
                     # Set URL and load (URL is set here, not in __init__, to avoid WebEngine crash)
-                    self.web_view.setUrl(QUrl(f"http://localhost:{self.MEMORY_VIEWER_PORT}"))
+                    self.web_view.setUrl(QUrl(url))
                 else:
                     # Open in system browser as fallback
                     import webbrowser
-                    webbrowser.open(f"http://localhost:{self.MEMORY_VIEWER_PORT}")
+                    if not webbrowser.open(url):
+                        self._show_viewer_error(
+                            f"Your browser could not be opened. Open {url} in your browser to view your memory."
+                        )
             else:
                 # Server failed to start - show error message
                 debug_log("memory viewer server failed to start", "desktop")
-                self._show_error_page(
+                self._show_viewer_error(
                     "The memory viewer server failed to start. "
                     "Check the console output for details."
                 )
         except Exception as e:
-            debug_log(f"error in memory viewer showEvent: {e}", "desktop")
-            self._show_error_page(f"Error: {e}")
+            debug_log(f"error opening memory viewer: {e}", "desktop")
+            self._show_viewer_error(
+                f"The memory viewer could not be opened. Try again, or open {url} in your browser."
+            )
 
     def closeEvent(self, event) -> None:
         """Called when window is closed."""
@@ -1240,10 +1722,78 @@ class MemoryViewerWindow(QMainWindow):
         event.accept()
 
 
+class DaemonThread(KeepAliveWorker):
+    """QThread that runs the Jarvis daemon inside the bundled app.
+
+    Inherits ``KeepAliveWorker`` so the object stays referenced in the
+    registry until its OS thread has fully finished: ``_on_daemon_finished``
+    clears ``tray.daemon_thread`` from a ``finished``-connected slot, and
+    dropping that last reference while the thread is still winding down
+    would destroy a running QThread and abort the whole app ("Fatal Python
+    error: Aborted" — #584/#575/#576, same class as #509/#407/#239).
+    """
+
+    def __init__(self, log_signals):
+        super().__init__()
+        self.log_signals = log_signals
+
+    def run(self):
+        """Run the daemon in this QThread."""
+        import sys as sys_module
+        old_stdout = sys_module.stdout
+        old_stderr = sys_module.stderr
+
+        try:
+            # Redirect stdout/stderr to capture logs
+            log_writer = LogStream(self.log_signals.dispatch_output)
+            sys_module.stdout = log_writer
+            sys_module.stderr = log_writer
+
+            try:
+                # Import and run the daemon
+                from jarvis.daemon import main as daemon_main
+                self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
+                self.log_signals.new_log.emit("📋 Initializing daemon components...\n")
+
+                # Run daemon - this should run the main loop
+                daemon_main()
+
+                from jarvis.daemon import is_stop_requested
+                if is_stop_requested():
+                    self.log_signals.new_log.emit("✅ Daemon stopped gracefully\n")
+                else:
+                    self.log_signals.new_log.emit("⚠️ Daemon exited unexpectedly\n")
+            except KeyboardInterrupt:
+                self.log_signals.new_log.emit("⏸️ Daemon interrupted\n")
+            except Exception as e:
+                error_msg = f"❌ Daemon runtime error: {str(e)}\n{traceback.format_exc()}\n"
+                self.log_signals.new_log.emit(error_msg)
+                # Also try to log via debug_log (though it might not work)
+                try:
+                    debug_log(f"daemon thread error: {e}", "desktop")
+                except Exception:
+                    pass
+            finally:
+                sys_module.stdout = old_stdout
+                sys_module.stderr = old_stderr
+        except Exception as e:
+            # Outer exception handler for setup errors
+            error_msg = f"❌ Daemon setup error: {str(e)}\n{traceback.format_exc()}\n"
+            try:
+                self.log_signals.new_log.emit(error_msg)
+            except Exception:
+                # If we can't emit, at least try stdout
+                print(error_msg, file=old_stderr)
+
+
 class JarvisSystemTray:
     """System tray application for Jarvis voice assistant."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        ollama_runtime_ownership: Optional[OllamaRuntimeOwnership] = None,
+    ):
         # Use existing QApplication if available, otherwise create one
         self.app = QApplication.instance()
         if self.app is None:
@@ -1255,6 +1805,9 @@ class JarvisSystemTray:
         self.daemon_thread: Optional[QThread] = None
         self.is_listening = False
         self.is_bundled = getattr(sys, 'frozen', False)
+        self._ollama_runtime_ownership = (
+            ollama_runtime_ownership or OllamaRuntimeOwnership()
+        )
 
         # Kill any orphaned Jarvis processes from previous sessions
         self.cleanup_orphaned_processes()
@@ -1263,6 +1816,7 @@ class JarvisSystemTray:
         self.log_viewer = LogViewerWindow()
         self.log_signals = LogSignals()
         self.log_signals.new_log.connect(self.log_viewer.append_log)
+        self.log_signals.voice_status.connect(self._on_voice_pause_status)
 
         # Create memory viewer window (hidden by default)
         self.memory_viewer = MemoryViewerWindow()
@@ -1278,15 +1832,43 @@ class JarvisSystemTray:
         self._dictation_history = DictationHistory()
         self.dictation_history_window = DictationHistoryWindow(history=self._dictation_history)
 
+        # Chat window is created lazily on first open (see show_chat). Kept
+        # alive for the session once created, same lifecycle as the dictation
+        # history window. ``self._chat_submit_fn`` is set when the daemon
+        # starts so the window can route queries in subprocess mode.
+        self.chat_window = None
+        self._chat_submit_fn = None
+        self._chat_control_fn = None
+        self._daemon_stop_expected = False
+        self._daemon_stuck = False
+
+        # Main-thread signal bridge for chat IPC. The log reader thread emits
+        # ``line_received`` (a queued connection) so the chat window is created
+        # and the IPC line is parsed on the Qt main thread, never on the
+        # worker thread (Qt widgets must be created on the GUI thread).
+        from desktop_app.chat_window import ChatIpcSignals
+        self._chat_ipc_signals = ChatIpcSignals()
+        self._chat_ipc_signals.line_received.connect(self._on_chat_ipc_line)
+
+        # Same bridge for the runtime-status dialog: the snapshot is
+        # gathered on a worker thread because it makes a blocking network
+        # call, and only the rendering belongs on the GUI thread.
+        self._runtime_status_signals = RuntimeStatusSignals()
+        self._runtime_status_signals.ready.connect(self._show_runtime_status_dialog)
+
         # Log reader threads
         self.log_reader_threads = []
 
         # Create system tray icon
+        from desktop_app.macos_tray import install_macos_tray_event_guard
+        install_macos_tray_event_guard()
         self.tray_icon = QSystemTrayIcon()
         self.update_icon()
 
         # Create context menu
         self.create_menu()
+        self.log_signals.task_event.connect(self._process_task_event)
+        self.face_window.set_tray_menu(self.menu)
 
         # Set up status checking timer
         self.status_timer = QTimer()
@@ -1346,22 +1928,23 @@ class JarvisSystemTray:
                     self.daemon_process.wait()
             except Exception as e:
                 debug_log(f"error during exit cleanup: {e}", "desktop")
+        _stop_owned_ollama_runtime(self._ollama_runtime_ownership)
 
     def create_menu(self) -> None:
         """Create the system tray context menu."""
         self.menu = QMenu()
 
-        # Toggle listening action
-        self.toggle_action = QAction("▶️ Почати слухати")
-        self.toggle_action.triggered.connect(self.toggle_listening)
-        self.menu.addAction(self.toggle_action)
-
-        self.menu.addSeparator()
-
         # View logs action
         self.logs_action = QAction("📝 Переглянути логи")
         self.logs_action.triggered.connect(self.show_log_viewer)
         self.menu.addAction(self.logs_action)
+
+        # Task centre action
+        self.task_centre = None
+        self.tasks_action = QAction("🧭 Центр задач")
+        self.tasks_action.triggered.connect(self.show_task_centre)
+        self.menu.addAction(self.tasks_action)
+        self._refresh_task_interface()
 
         # Memory viewer action
         self.memory_action = QAction("🧠 Переглядач пам'яті")
@@ -1372,6 +1955,11 @@ class JarvisSystemTray:
         self.dictation_history_action = QAction("🎙️ Історія диктування")
         self.dictation_history_action.triggered.connect(self.show_dictation_history)
         self.menu.addAction(self.dictation_history_action)
+
+        # Chat window action
+        self.chat_action = QAction("💬 Чат")
+        self.chat_action.triggered.connect(self.show_chat)
+        self.menu.addAction(self.chat_action)
 
         # Face window action
         self.face_action = QAction("👤 Показати обличчя")
@@ -1387,6 +1975,11 @@ class JarvisSystemTray:
         self.settings_action = QAction("⚙️ Налаштування")
         self.settings_action.triggered.connect(self.show_settings)
         self.menu.addAction(self.settings_action)
+
+        # Runtime diagnostics action
+        self.runtime_status_action = QAction("🩺 Статус системи")
+        self.runtime_status_action.triggered.connect(self.show_runtime_status)
+        self.menu.addAction(self.runtime_status_action)
 
         # Check for updates action
         self.check_updates_action = QAction("🔄 Перевірити оновлення")
@@ -1411,6 +2004,14 @@ class JarvisSystemTray:
 
         self.menu.addSeparator()
 
+        # Assistant power action
+        self.toggle_action = QAction("▶️ Увімкнути")
+        self.toggle_action.triggered.connect(self.toggle_listening)
+        self.menu.addAction(self.toggle_action)
+
+        self._initialise_voice_pause_controls()
+        self.menu.addAction(self.voice_pause_action)
+
         # Status action (non-clickable)
         self.status_action = QAction("⚪ Статус: зупинено")
         self.status_action.setEnabled(False)
@@ -1423,6 +2024,7 @@ class JarvisSystemTray:
         self.quit_action.triggered.connect(self.quit_app)
         self.menu.addAction(self.quit_action)
 
+        apply_theme(self.menu)
         self.tray_icon.setContextMenu(self.menu)
 
     def _maybe_add_cuda_recovery_action(self) -> None:
@@ -1457,11 +2059,10 @@ class JarvisSystemTray:
 
         reply = QMessageBox.question(
             None,
-            "Reinstall GPU libraries",
+            "Перевстановлення бібліотек GPU",
             (
-                "This will download cuBLAS and cuDNN (~1.1 GB) and install them "
-                "into the Jarvis program folder. You'll see a UAC prompt. "
-                "Continue?"
+                "Це завантажить cuBLAS і cuDNN (близько 1.1 ГБ) та встановить їх "
+                "у теку програми Jarvis. Ти побачиш запит UAC. Продовжити?"
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1473,21 +2074,20 @@ class JarvisSystemTray:
         if not ok:
             QMessageBox.warning(
                 None,
-                "Reinstall GPU libraries",
+                "Перевстановлення бібліотек GPU",
                 (
-                    "Could not launch the installer. If you dismissed the UAC "
-                    f"prompt, try again. See the log at\n{action_spec.target_dir / 'install.log'}"
+                    "Не вдалося запустити інсталятор. Якщо ти відхилив запит UAC, "
+                    f"спробуй ще раз. Лог дивись у\n{action_spec.target_dir / 'install.log'}"
                 ),
             )
             return
 
         QMessageBox.information(
             None,
-            "Reinstall GPU libraries",
+            "Перевстановлення бібліотек GPU",
             (
-                "The CUDA installer is running. Once it finishes, restart "
-                f"Jarvis to use GPU acceleration. See {action_spec.target_dir / 'install.log'} "
-                "for details."
+                "Інсталятор CUDA запущено. Коли він завершиться, перезапусти "
+                f"Jarvis, щоб увімкнути GPU-прискорення. Деталі: {action_spec.target_dir / 'install.log'}"
             ),
         )
 
@@ -1504,20 +2104,16 @@ class JarvisSystemTray:
             self.stop_daemon()
 
         # Face should look asleep while wizard is open (daemon isn't running)
-        try:
-            from desktop_app.face_widget import JarvisState, get_jarvis_state
-            get_jarvis_state().set_state(JarvisState.ASLEEP)
-        except Exception:
-            pass
+        self._set_face_asleep()
 
         wizard = SetupWizard()
         result = wizard.exec()
 
-        # Restart daemon after wizard completes (finished or cancelled)
-        # This ensures any config changes (model selection, etc.) are applied
-        # For first-time users: daemon wasn't running, so we start it
-        # For existing users: restart to apply changes
-        if result == QWizard.DialogCode.Accepted or was_listening:
+        # Restart daemon only when the wizard was completed.
+        # Cancelling means the user didn't finalise their setup, so
+        # we leave the daemon stopped rather than starting with a
+        # potentially incomplete configuration.
+        if result == QWizard.DialogCode.Accepted:
             self.start_daemon()
 
     def show_settings(self) -> None:
@@ -1528,17 +2124,58 @@ class JarvisSystemTray:
         dialog = SettingsWindow()
         result = dialog.exec()
 
+        if result == QDialog.DialogCode.Accepted:
+            self._refresh_task_interface()
+
         # If settings were saved and daemon is running, offer to restart
         if result == QDialog.DialogCode.Accepted and self.is_listening:
             reply = QMessageBox.question(
-                None, "🔄 Restart?",
-                "Settings saved. Restart Jarvis now to apply changes?",
+                None, "🔄 Перезапустити?",
+                "Налаштування збережено. Перезапустити Jarvis зараз, щоб застосувати зміни?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self.stop_daemon()
                 self.start_daemon()
+
+    def collect_runtime_status(self) -> RuntimeStatusSnapshot:
+        """Collect current runtime state for the tray diagnostics dialog."""
+        return _collect_runtime_status_snapshot(
+            is_listening=self.is_listening,
+            is_bundled=self.is_bundled,
+            daemon_process=self.daemon_process,
+            daemon_thread=self.daemon_thread,
+            ollama_runtime_ownership=self._ollama_runtime_ownership,
+        )
+
+    def show_runtime_status(self) -> None:
+        """Show a compact diagnostic summary of Jarvis' active runtime.
+
+        The snapshot is collected on a worker thread and delivered back
+        through a signal, the same marshalling this app already uses for
+        chat events. Collecting it inline would run ``check_ollama_server``
+        — a blocking request with a five second timeout — on the Qt main
+        thread, freezing every menu in the app at precisely the moment the
+        user reached for diagnostics because something looked wrong.
+        """
+        import threading
+
+        def _collect():
+            try:
+                snapshot = self.collect_runtime_status()
+            except Exception as exc:
+                debug_log(f"runtime status collection failed: {exc}", "desktop")
+                return
+            self._runtime_status_signals.ready.emit(snapshot)
+
+        threading.Thread(
+            target=_collect, name="runtime-status", daemon=True,
+        ).start()
+
+    def _show_runtime_status_dialog(self, snapshot) -> None:
+        """Render the collected snapshot. Runs on the Qt main thread."""
+        RuntimeStatusDialog(snapshot).exec()
 
     def check_for_updates(self, show_no_update_dialog: bool = False) -> None:
         """Check for available updates.
@@ -1562,7 +2199,7 @@ class JarvisSystemTray:
                 msg.setIcon(QMessageBox.Icon.Information)
                 msg.setWindowTitle("Оновлення")
                 msg.setText("Автооновлення доступне лише у зібраному десктоп-застосунку.")
-                msg.setInformativeText("You're running from source. Use git pull to update.")
+                msg.setInformativeText("Ти запускаєш Jarvis з джерела. Онови його через git pull.")
                 msg.setStyleSheet(JARVIS_THEME_STYLESHEET)
                 msg.exec()
             return
@@ -1606,23 +2243,127 @@ class JarvisSystemTray:
             if show_no_update_dialog:
                 show_update_error_dialog(str(e))
 
+    def show_launch_windows(self) -> None:
+        """Open the log viewer and face window once at app launch.
+
+        Starting or stopping the assistant never changes window visibility
+        (start_daemon/stop_daemon leave it untouched), so the
+        launch windows are opened here explicitly instead of inside
+        start_daemon.
+        """
+        self.log_viewer.show()
+        self.log_viewer.raise_()
+        self.log_viewer.activateWindow()
+        self.face_window.show()
+        self.face_window.raise_()
+
     def show_log_viewer(self) -> None:
         """Show the log viewer window and bring it to front."""
         self.log_viewer.show()
         self.log_viewer.raise_()
         self.log_viewer.activateWindow()
 
+    def _refresh_task_interface(self) -> bool:
+        """Keep the task window and menu behind the shared configuration switch."""
+        enabled = _background_tasks_enabled()
+        self.tasks_action.setVisible(enabled)
+        if enabled and self.task_centre is None:
+            from desktop_app.task_centre import TaskCentreWindow
+            self.task_centre = TaskCentreWindow(
+                submit_callback=self.submit_task, cancel_callback=self.cancel_task,
+            )
+        elif not enabled and self.task_centre is not None:
+            self.task_centre.close()
+            self.task_centre.deleteLater()
+            self.task_centre = None
+        return enabled
+
+    def _process_task_event(self, line: str) -> None:
+        if self.task_centre is not None:
+            self.task_centre.process_log_line(line)
+
+    def show_task_centre(self) -> None:
+        """Show the interactive task centre when background work is enabled."""
+        if not self._refresh_task_interface():
+            return
+        self.task_centre.show()
+        self.task_centre.raise_()
+        self.task_centre.activateWindow()
+
+    def submit_task(self, prompt: str, *, request_id: str):
+        """Submit a prompt to the in-process or subprocess daemon."""
+        if not _background_tasks_enabled():
+            raise RuntimeError("Background tasks are disabled")
+        if self.is_bundled:
+            from jarvis.daemon import submit_task
+            return submit_task(prompt)
+        if self.daemon_process is None or self.daemon_process.stdin is None:
+            raise RuntimeError("Start Jarvis before submitting a task")
+        import json
+        self.daemon_process.stdin.write(
+            f"TASK:{json.dumps({'action': 'submit', 'prompt': prompt, 'request_id': request_id}, ensure_ascii=False)}\n"
+        )
+        self.daemon_process.stdin.flush()
+        return None
+
+    def cancel_task(self, task_id: str):
+        """Cancel a prompt in the in-process or subprocess daemon."""
+        if not _background_tasks_enabled():
+            return False
+        if self.is_bundled:
+            from jarvis.daemon import cancel_task
+            return cancel_task(task_id)
+        if self.daemon_process is None or self.daemon_process.stdin is None:
+            raise RuntimeError("Start Jarvis before cancelling a task")
+        import json
+        self.daemon_process.stdin.write(
+            f"TASK:{json.dumps({'action': 'cancel', 'id': task_id})}\n"
+        )
+        self.daemon_process.stdin.flush()
+        return True
+
     def show_memory_viewer(self) -> None:
-        """Show the memory viewer window and bring it to front."""
-        self.memory_viewer.show()
-        self.memory_viewer.raise_()
-        self.memory_viewer.activateWindow()
+        """Open memory in the embedded viewer or system browser."""
+        self.memory_viewer.open_viewer()
 
     def show_dictation_history(self) -> None:
         """Show the dictation history window and bring it to front."""
         self.dictation_history_window.show()
         self.dictation_history_window.raise_()
         self.dictation_history_window.activateWindow()
+
+    def show_chat(self) -> None:
+        """Show the text chat window (created lazily on first open)."""
+        if self.chat_window is None:
+            from desktop_app.chat_window import ChatWindow
+            self.chat_window = ChatWindow(
+                submit_fn=self._chat_submit_fn,
+                daemon_available=self.is_listening,
+                cancel_fn=getattr(self, "_chat_cancel_fn", None),
+                control_fn=getattr(self, "_chat_control_fn", None),
+            )
+        else:
+            self.chat_window._submit_fn = self._chat_submit_fn
+            self.chat_window._cancel_fn = getattr(self, "_chat_cancel_fn", None)
+            self.chat_window._control_fn = getattr(self, "_chat_control_fn", None)
+            self.chat_window.set_daemon_status(
+                "running" if self.is_listening else "stopped"
+            )
+        self.chat_window.show()
+        self.chat_window.raise_()
+        self.chat_window.activateWindow()
+
+    def _set_chat_daemon_available(self, available: bool) -> None:
+        """Update an existing chat window when the daemon starts or stops."""
+        self._set_chat_daemon_status("running" if available else "stopped")
+
+    def _set_chat_daemon_status(self, status: str) -> None:
+        """Update an existing chat window with daemon lifecycle state."""
+        if self.chat_window is None:
+            return
+        self.chat_window._submit_fn = self._chat_submit_fn
+        self.chat_window._control_fn = getattr(self, "_chat_control_fn", None)
+        self.chat_window.set_daemon_status(status)
 
     def _connect_dictation_history(self, retries_left: int = 3) -> None:
         """Wire dictation engine's result callback to the history window signal.
@@ -1656,7 +2397,6 @@ class JarvisSystemTray:
         """Show the face window and bring it to front."""
         self.face_window.show()
         self.face_window.raise_()
-        self.face_window.activateWindow()
 
     def open_directory(self, directory_path: Path, directory_name: str) -> None:
         """Open a directory in the system file manager."""
@@ -1686,7 +2426,7 @@ class JarvisSystemTray:
 
     def open_config_directory(self) -> None:
         """Open the configuration directory in the system file manager."""
-        config_path = default_config_path()
+        config_path = get_config_path()
         config_dir = config_path.parent
         self.open_directory(config_dir, "Config")
 
@@ -1745,6 +2485,122 @@ class JarvisSystemTray:
 
         self.tray_icon.setIcon(icon)
 
+    def _set_face_asleep(self) -> None:
+        """Reset the face to asleep so it doesn't look ready while the daemon is down."""
+        try:
+            from jarvis.activity import JarvisState, get_jarvis_state
+            get_jarvis_state().set_state(JarvisState.ASLEEP)
+        except Exception:
+            pass
+
+    def _initialise_voice_pause_controls(self) -> None:
+        self._voice_pause_state = False
+        self._voice_pause_request_id = None
+        self._voice_pause_owner = None
+        self._voice_pause_timer = QTimer()
+        self._voice_pause_timer.setSingleShot(True)
+        self._voice_pause_timer.setInterval(10000)
+        self._voice_pause_timer.timeout.connect(self._voice_pause_timed_out)
+        self.voice_pause_action = QAction("⏸️ Призупинити слухання")
+        self.voice_pause_action.setToolTip("Текстовий чат і диктування залишаються доступними, поки голосове слухання на паузі")
+        self.voice_pause_action.setEnabled(False)
+        self.voice_pause_action.triggered.connect(self.toggle_voice_pause)
+
+    def _sync_voice_pause_controls(self) -> None:
+        owner = self.daemon_thread if self.is_bundled else self.daemon_process
+        active = self.is_listening and not self._daemon_stop_expected and owner is not None
+        if not active or owner is not self._voice_pause_owner:
+            self._voice_pause_timer.stop()
+            self._voice_pause_request_id = None
+            self._voice_pause_state = False
+            self._voice_pause_owner = owner if active else None
+            self.voice_pause_action.setText("⏸️ Призупинити слухання")
+            if active:
+                self.status_action.setText("🟢 Статус: слухаю")
+            elif not self.is_listening:
+                self.status_action.setText("⚪ Статус: зупинено")
+        self.voice_pause_action.setEnabled(active and self._voice_pause_request_id is None)
+
+    def toggle_voice_pause(self) -> None:
+        import json
+        import uuid
+        from jarvis.daemon import VOICE_PAUSE_IPC_PREFIX, set_voice_listening_paused
+        self._sync_voice_pause_controls()
+        if not self.voice_pause_action.isEnabled():
+            return
+        paused = not self._voice_pause_state
+        request_id = str(uuid.uuid4())
+        self._voice_pause_request_id = request_id
+        self.voice_pause_action.setEnabled(False)
+        self.voice_pause_action.setText("⏳ Призупиняю слухання…" if paused else "⏳ Відновлюю слухання…")
+        self._voice_pause_timer.start()
+        debug_log(f"requesting voice pause: {paused}", "desktop")
+        try:
+            if self.is_bundled:
+                result = set_voice_listening_paused(paused)
+                self._apply_voice_pause_status({
+                    'request_id': request_id, 'available': result is not None, 'paused': result,
+                })
+            else:
+                self.daemon_process.stdin.write(VOICE_PAUSE_IPC_PREFIX + json.dumps({
+                    'paused': paused, 'request_id': request_id,
+                }) + '\n')
+                self.daemon_process.stdin.flush()
+        except Exception as exc:
+            debug_log(f"voice pause control failed ({type(exc).__name__})", "desktop")
+            self._voice_pause_unknown("Голосове слухання не підтвердило зміну. Спробуй ще раз або перезапусти Jarvis.")
+
+    def _on_voice_pause_status(self, owner, line: str) -> None:
+        import json
+        from jarvis.daemon import VOICE_STATUS_IPC_PREFIX
+        if (self.is_bundled or owner is not self.daemon_process
+                or not self.is_listening or self._daemon_stop_expected):
+            return
+        try:
+            if not line.startswith(VOICE_STATUS_IPC_PREFIX):
+                return
+            payload = json.loads(line[len(VOICE_STATUS_IPC_PREFIX):])
+            if not isinstance(payload, dict) or payload.get('type') != 'status':
+                return
+            self._apply_voice_pause_status(payload.get('data'))
+        except (ValueError, TypeError):
+            debug_log("invalid voice pause acknowledgement", "desktop")
+
+    def _apply_voice_pause_status(self, status) -> None:
+        if (not isinstance(status, dict) or self._voice_pause_request_id is None
+                or status.get('request_id') != self._voice_pause_request_id
+                or not isinstance(status.get('available'), bool)):
+            return
+        if not status['available']:
+            self._voice_pause_unknown("Голосове слухання недоступне. Спробуй після запуску або перезапусти Jarvis.")
+            return
+        if not isinstance(status.get('paused'), bool):
+            return
+        self._voice_pause_timer.stop()
+        self._voice_pause_request_id = None
+        self._voice_pause_state = status['paused']
+        self.voice_pause_action.setText("▶️ Відновити слухання" if status['paused'] else "⏸️ Призупинити слухання")
+        self.voice_pause_action.setEnabled(True)
+        self.status_action.setText("🟠 Статус: голос на паузі (чат доступний)" if status['paused'] else "🟢 Статус: слухаю")
+        self.tray_icon.setToolTip("Jarvis: голос на паузі" if status['paused'] else "Jarvis: слухає")
+        self.log_signals.new_log.emit("⏸️ Voice listening paused. Text chat and dictation remain available.\n"
+                                      if status['paused'] else "🎤 Voice listening resumed.\n")
+        debug_log(f"voice pause confirmed: {status['paused']}", "desktop")
+
+    def _voice_pause_unknown(self, message: str) -> None:
+        self._voice_pause_timer.stop()
+        self._voice_pause_request_id = None
+        self._voice_pause_state = None
+        self.voice_pause_action.setText("⏸️ Призупинити слухання")
+        self.voice_pause_action.setEnabled(self.is_listening and not self._daemon_stop_expected)
+        self.status_action.setText("⚠️ Статус: стан голосу невідомий")
+        self.tray_icon.setToolTip("Jarvis: стан голосу невідомий")
+        self.log_signals.new_log.emit(f"⚠️ {message}\n")
+
+    def _voice_pause_timed_out(self) -> None:
+        if self._voice_pause_request_id is not None:
+            self._voice_pause_unknown("Голосове слухання не підтвердило зміну. Спробуй ще раз або перезапусти Jarvis.")
+
     def toggle_listening(self) -> None:
         """Toggle the Jarvis daemon on/off."""
         if self.is_listening:
@@ -1752,92 +2608,44 @@ class JarvisSystemTray:
         else:
             self.start_daemon()
 
+    def _daemon_alive(self) -> bool:
+        """True while a daemon this app started is still running (or stuck stopping)."""
+        if self._daemon_stop_expected:
+            return True
+        thread = getattr(self, "daemon_thread", None)
+        if thread is not None and not thread.isFinished():
+            return True
+        process = getattr(self, "daemon_process", None)
+        return process is not None and process.poll() is None
+
     def start_daemon(self) -> None:
         """Start the Jarvis daemon."""
+        # A retained owner or active shutdown blocks replacement.
+        if self._daemon_alive():
+            if getattr(self, "_daemon_stuck", False):
+                self.log_signals.new_log.emit(
+                    "⚠️ The previous daemon is still shutting down. Wait for it to finish before starting again.\n"
+                )
+            else:
+                self.log_signals.new_log.emit("ℹ️ Jarvis is already running.\n")
+            debug_log("start_daemon ignored: a daemon is still alive", "desktop")
+            return
+        self._daemon_stuck = False
+        self._daemon_stop_expected = False
+        self._set_chat_daemon_status("starting")
         try:
             if self.is_bundled:
                 # When bundled, run daemon in a QThread since Qt components may be used
-
-                class DaemonThread(QThread):
-                    """QThread to run the daemon."""
-                    def __init__(self, log_signals):
-                        super().__init__()
-                        self.log_signals = log_signals
-
-                    def run(self):
-                        """Run the daemon in this QThread."""
-                        import sys as sys_module
-                        old_stdout = sys_module.stdout
-                        old_stderr = sys_module.stderr
-
-                        try:
-                            # Redirect stdout/stderr to capture logs
-                            class LogWriter:
-                                def __init__(self, emit_func):
-                                    self.emit_func = emit_func
-                                    self.buffer = ""
-
-                                def write(self, text):
-                                    if text:
-                                        # Handle both bytes and str (Flask can send bytes)
-                                        if isinstance(text, bytes):
-                                            text = text.decode('utf-8', errors='replace')
-                                        self.buffer += text
-                                        if '\n' in self.buffer:
-                                            lines = self.buffer.split('\n')
-                                            self.buffer = lines[-1]
-                                            for line in lines[:-1]:
-                                                if line.strip():
-                                                    self.emit_func(line + '\n')
-
-                                def flush(self):
-                                    if self.buffer.strip():
-                                        self.emit_func(self.buffer)
-                                        self.buffer = ""
-
-                            log_writer = LogWriter(self.log_signals.new_log.emit)
-                            sys_module.stdout = log_writer
-                            sys_module.stderr = log_writer
-
-                            try:
-                                # Import and run the daemon
-                                from jarvis.daemon import main as daemon_main
-                                self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
-                                self.log_signals.new_log.emit("📋 Initializing daemon components...\n")
-
-                                # Run daemon - this should run the main loop
-                                daemon_main()
-
-                                from jarvis.daemon import is_stop_requested
-                                if is_stop_requested():
-                                    self.log_signals.new_log.emit("✅ Daemon stopped gracefully\n")
-                                else:
-                                    self.log_signals.new_log.emit("⚠️ Daemon exited unexpectedly\n")
-                            except KeyboardInterrupt:
-                                self.log_signals.new_log.emit("⏸️ Daemon interrupted\n")
-                            except Exception as e:
-                                error_msg = f"❌ Daemon runtime error: {str(e)}\n{traceback.format_exc()}\n"
-                                self.log_signals.new_log.emit(error_msg)
-                                # Also try to log via debug_log (though it might not work)
-                                try:
-                                    debug_log(f"daemon thread error: {e}", "desktop")
-                                except Exception:
-                                    pass
-                            finally:
-                                sys_module.stdout = old_stdout
-                                sys_module.stderr = old_stderr
-                        except Exception as e:
-                            # Outer exception handler for setup errors
-                            error_msg = f"❌ Daemon setup error: {str(e)}\n{traceback.format_exc()}\n"
-                            try:
-                                self.log_signals.new_log.emit(error_msg)
-                            except Exception:
-                                # If we can't emit, at least try stdout
-                                print(error_msg, file=old_stderr)
-
                 self.daemon_thread = DaemonThread(self.log_signals)
-                # Connect finished signal to reset UI state
-                self.daemon_thread.finished.connect(lambda: self._on_daemon_finished())
+                # Reset UI state on completion. QueuedConnection guarantees the
+                # slot runs on the main thread (the finished signal is emitted
+                # from the worker's OS thread) and the KeepAliveWorker registry
+                # keeps the object alive until that thread has fully exited.
+                worker = self.daemon_thread
+                self.daemon_thread.finished.connect(
+                    lambda: self._on_daemon_finished(worker),
+                    Qt.ConnectionType.QueuedConnection,
+                )
                 self.daemon_thread.start()
 
                 # Connect dictation engine to history window once daemon is ready
@@ -1853,6 +2661,12 @@ class JarvisSystemTray:
                     env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}"
                 else:
                     env["PYTHONPATH"] = str(src_path)
+                env["JARVIS_TASK_IPC"] = "1"
+                # Signal the daemon that we own its stdin (chat query-in IPC)
+                # so it starts the stdin monitor. Without this the daemon would
+                # treat a non-TTY stdin as "no monitor" on non-Windows, and a
+                # stray /dev/null wouldn't kill it.
+                env["JARVIS_STDIN_IPC"] = "1"
 
                 # Use creationflags to prevent console window popup on Windows
                 # CREATE_NEW_PROCESS_GROUP is needed for CTRL_BREAK_EVENT to work
@@ -1873,6 +2687,75 @@ class JarvisSystemTray:
                     creationflags=creationflags,
                 )
 
+                # In subprocess mode the chat window can't call the daemon
+                # directly, so it writes a __CHAT_QUERY__: line to stdin.
+                # The reply comes back as __CHAT__: events on stdout, parsed
+                # in _read_daemon_logs and routed to the chat window's signals.
+                from jarvis.daemon import CHAT_CANCEL_IPC_PREFIX, CHAT_QUERY_IPC_PREFIX
+                _proc = self.daemon_process
+
+                def _submit_chat_subprocess(text: str) -> None:
+                    import json as _json
+                    try:
+                        _proc.stdin.write(f"{CHAT_QUERY_IPC_PREFIX}{_json.dumps({'text': text})}\n")
+                        _proc.stdin.flush()
+                    except Exception as exc:
+                        # stdin closed / pipe broken (daemon died or is
+                        # restarting). Surface a terminal event so the chat
+                        # window resets instead of hanging in the thinking
+                        # state forever waiting for a reply that won't come.
+                        debug_log(f"chat stdin submit failed: {exc}", "desktop")
+                        if self.chat_window is not None:
+                            self.chat_window.set_daemon_status("crashed")
+                            self.chat_window.signals.completed.emit(None)
+
+                def _cancel_chat_subprocess() -> None:
+                    """Ask the daemon to drop the query it is running.
+
+                    Same pipe as submission, for the same reason: the
+                    query lives in the daemon process, so the flag has to
+                    be set there. A broken pipe here is not worth
+                    surfacing — the window has already refused the reply
+                    locally, and a dead daemon has no query to cancel.
+                    """
+                    try:
+                        _proc.stdin.write(f"{CHAT_CANCEL_IPC_PREFIX}\n")
+                        _proc.stdin.flush()
+                    except Exception as exc:
+                        debug_log(f"chat stdin cancel failed: {exc}", "desktop")
+
+                def _control_chat_subprocess(kind: str, payload: Optional[dict] = None) -> None:
+                    """Route a rewind command to the daemon's stdin.
+
+                    ``kind`` is ``rewind``; the matching IPC line carries the
+                    payload as prefix+JSON. A broken pipe is not worth
+                    surfacing: the window has already updated its own
+                    transcript, and a dead daemon has no memory to rewind.
+                    """
+                    import json as _json
+                    from jarvis.daemon import CHAT_REWIND_IPC_PREFIX
+                    if kind != "rewind":
+                        debug_log(f"unknown chat control command: {kind}", "desktop")
+                        return
+                    try:
+                        _proc.stdin.write(
+                            f"{CHAT_REWIND_IPC_PREFIX}{_json.dumps(payload)}\n"
+                        )
+                        _proc.stdin.flush()
+                    except Exception as exc:
+                        debug_log(f"chat stdin control failed: {exc}", "desktop")
+
+                self._chat_submit_fn = _submit_chat_subprocess
+                self._chat_cancel_fn = _cancel_chat_subprocess
+                self._chat_control_fn = _control_chat_subprocess
+                # If the chat window already exists (daemon restarted while
+                # the window was open), refresh its submit fn so it doesn't
+                # keep writing to the old (dead) subprocess stdin.
+                if self.chat_window is not None:
+                    self.chat_window._submit_fn = self._chat_submit_fn
+                    self.chat_window._cancel_fn = self._chat_cancel_fn
+                    self.chat_window.set_daemon_status("running")
+
                 # Start log reader thread
                 log_thread = threading.Thread(
                     target=self._read_daemon_logs,
@@ -1883,14 +2766,10 @@ class JarvisSystemTray:
                 self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
 
             self.is_listening = True
-            self.toggle_action.setText("⏸️ Зупинити слухання")
+            self.toggle_action.setText("⏻ Вимкнути")
             self.status_action.setText("🟢 Статус: слухаю")
             self.update_icon()
-
-            # Show log viewer when starting listening
-            self.log_viewer.show()
-            self.log_viewer.raise_()
-            self.log_viewer.activateWindow()
+            self._set_chat_daemon_status("running")
 
             self.tray_icon.showMessage(
                 "Jarvis запущено",
@@ -1899,14 +2778,12 @@ class JarvisSystemTray:
                 2000
             )
 
-            # Show face window when starting
-            self.face_window.show()
-            self.face_window.raise_()
-
             debug_log("daemon started from desktop app", "desktop")
 
         except Exception as e:
             debug_log(f"failed to start daemon: {e}", "desktop")
+            self._chat_submit_fn = None
+            self._set_chat_daemon_status("crashed")
             self.log_signals.new_log.emit(f"❌ Failed to start: {str(e)}\n{traceback.format_exc()}\n")
             self.tray_icon.showMessage(
                 "Помилка запуску Jarvis",
@@ -1915,29 +2792,36 @@ class JarvisSystemTray:
                 3000
             )
 
-    def _on_daemon_finished(self) -> None:
-        """Called when daemon thread finishes."""
+    def _on_daemon_finished(self, worker: DaemonThread) -> None:
+        """Retire the owning worker without disturbing a replacement runtime."""
+        if worker is not self.daemon_thread or not worker.isFinished():
+            return
+        self.daemon_thread = None
+        self._daemon_stuck = False
+        # stop_daemon owns the UI transition while it processes Qt events.
+        if self._daemon_stop_expected:
+            return
         if self.is_listening:
             self.is_listening = False
-            self.toggle_action.setText("▶️ Почати слухати")
+            self._chat_submit_fn = None
+            self.toggle_action.setText("▶️ Увімкнути")
             self.status_action.setText("⚪ Статус: зупинено")
             self.update_icon()
-            self.daemon_thread = None
-            # Reset face to asleep so it doesn't look ready while daemon is down
-            try:
-                from desktop_app.face_widget import JarvisState, get_jarvis_state
-                get_jarvis_state().set_state(JarvisState.ASLEEP)
-            except Exception:
-                pass
+            self._set_chat_daemon_status("crashed")
+            self._set_face_asleep()
 
     def _read_daemon_logs(self) -> None:
         """Read logs from daemon subprocess in a background thread."""
         if not self.daemon_process or not self.daemon_process.stdout:
             return
 
+        from jarvis.daemon import CHAT_IPC_PREFIX, VOICE_STATUS_IPC_PREFIX
+        from jarvis.tasks import TASK_EVENT_PREFIX
+        process = self.daemon_process
+
         try:
             while True:
-                line = self.daemon_process.stdout.readline()
+                line = process.stdout.readline()
                 if not line:
                     # EOF - process has ended
                     debug_log("log reader: EOF reached, daemon stdout closed", "desktop")
@@ -1945,26 +2829,66 @@ class JarvisSystemTray:
                 # Debug: log IPC events specifically
                 if "__DIARY__:" in line:
                     debug_log(f"log reader: IPC event read: {line[:80]}...", "desktop")
-                self.log_signals.new_log.emit(line)
+                # Route chat events to the main thread via the IPC signal
+                # bridge. The line is parsed and the chat window is created
+                # on the Qt main thread, never here on the log reader thread
+                # (Qt widgets must be created on the GUI thread).
+                if line.startswith(CHAT_IPC_PREFIX):
+                    self._chat_ipc_signals.line_received.emit(line)
+                elif line.startswith(VOICE_STATUS_IPC_PREFIX):
+                    self.log_signals.voice_status.emit(process, line)
+                elif line.startswith(TASK_EVENT_PREFIX):
+                    self.log_signals.task_event.emit(line)
+                if _should_emit_as_log(line):
+                    self.log_signals.new_log.emit(line)
         except Exception as e:
             debug_log(f"log reader error: {e}", "desktop")
             self.log_signals.new_log.emit(f"⚠️ Log reader error: {e}\n")
 
-    def stop_daemon(self, show_diary_dialog: bool = True) -> None:
+    def _on_chat_ipc_line(self, line: str) -> None:
+        """Handle a ``__CHAT__:`` event line on the Qt main thread.
+
+        Creates the chat window lazily (safe on the GUI thread) and forwards
+        the line to ``ChatWindow.process_ipc_line`` for parsing + signal emit.
+        """
+        if self.chat_window is None:
+            from desktop_app.chat_window import ChatWindow
+            self.chat_window = ChatWindow(
+                submit_fn=self._chat_submit_fn,
+                daemon_available=self.is_listening,
+                cancel_fn=getattr(self, "_chat_cancel_fn", None),
+            )
+        self.chat_window.process_ipc_line(line)
+
+    def stop_daemon(
+        self,
+        show_diary_dialog: bool = True,
+    ) -> None:
         """Stop the Jarvis daemon.
 
         Args:
             show_diary_dialog: If True (and bundled), shows a dialog with live diary update progress.
         """
+        if self._daemon_stop_expected:
+            return
+        worker = self.daemon_thread
+
         # Timeout must be longer than SHUTDOWN_DIARY_TIMEOUT_SEC (45s) in daemon.py
         # to allow the diary update LLM call to complete before force-killing
         shutdown_wait_timeout_sec = 60
         diary_dialog = None
 
-        debug_log(f"stop_daemon called: is_bundled={self.is_bundled}, daemon_thread={self.daemon_thread}, show_diary_dialog={show_diary_dialog}", "desktop")
+        debug_log(
+            f"stop_daemon called: is_bundled={self.is_bundled}, "
+            f"daemon_thread={self.daemon_thread}, "
+            f"show_diary_dialog={show_diary_dialog}",
+            "desktop",
+        )
 
         try:
-            if self.is_bundled and self.daemon_thread:
+            self._daemon_stop_expected = True
+            self._set_chat_daemon_status("stopping")
+            if self.is_bundled and worker:
                 # When running in a QThread, use the stop flag for graceful shutdown
                 # This ensures the daemon's finally block runs (for diary update)
                 self.log_signals.new_log.emit("⏸️ Stopping Jarvis daemon...\n")
@@ -1997,12 +2921,6 @@ class JarvisSystemTray:
                         on_complete=on_complete,
                     )
 
-                    # Hide other windows while showing diary dialog
-                    if hasattr(self, 'face_window') and self.face_window and self.face_window.isVisible():
-                        self.face_window.hide()
-                    if hasattr(self, 'log_viewer') and self.log_viewer.isVisible():
-                        self.log_viewer.hide()
-
                     # Show dialog (non-modal so we can process events)
                     diary_dialog.show()
                     diary_dialog.raise_()
@@ -2017,7 +2935,7 @@ class JarvisSystemTray:
                     # If the daemon doesn't stop gracefully, it will be killed on process exit
                     start_time = time.time()
                     warned = False
-                    while not self.daemon_thread.isFinished():
+                    while not worker.isFinished():
                         self.app.processEvents()
                         elapsed = time.time() - start_time
                         if elapsed > shutdown_wait_timeout_sec and not warned:
@@ -2045,13 +2963,21 @@ class JarvisSystemTray:
                     from jarvis.daemon import request_stop
                     request_stop()
 
-                    if not self.daemon_thread.wait(shutdown_wait_timeout_sec * 1000):
+                    if not worker.wait(shutdown_wait_timeout_sec * 1000):
                         self.log_signals.new_log.emit("⚠️ Daemon taking longer than expected...\n")
                         debug_log("daemon thread not responding to stop request", "desktop")
                         # Wait up to 3x timeout total before giving up
-                        self.daemon_thread.wait(shutdown_wait_timeout_sec * 2000)
+                        worker.wait(shutdown_wait_timeout_sec * 2000)
 
-                self.daemon_thread = None
+                if worker.isFinished():
+                    self.daemon_thread = None
+                else:
+                    # Retain the owner until its OS thread has finished.
+                    self._daemon_stuck = True
+                    self.log_signals.new_log.emit(
+                        "⚠️ The daemon is still shutting down. Starting is blocked until it finishes.\n"
+                    )
+                    debug_log("daemon thread still alive after give-up; marked stuck", "desktop")
             elif self.daemon_process:
                 # For subprocess mode, show diary dialog with IPC-based updates
                 # The existing log reader thread emits signals; we use a queue to collect lines
@@ -2076,13 +3002,8 @@ class JarvisSystemTray:
                     diary_dialog.activateWindow()
                     self.app.processEvents()
 
-                    # Hide other windows
-                    if hasattr(self, 'face_window') and self.face_window and self.face_window.isVisible():
-                        self.face_window.hide()
-                    if hasattr(self, 'log_viewer') and self.log_viewer.isVisible():
-                        self.log_viewer.hide()
-
-                # Send signal for graceful shutdown
+                # Send signal for graceful shutdown. The daemon runs its
+                # final diary update in its shutdown block regardless.
                 if sys.platform == "win32":
                     # On Windows, signals don't work reliably with CREATE_NO_WINDOW
                     # Close stdin to trigger graceful shutdown in daemon
@@ -2173,11 +3094,16 @@ class JarvisSystemTray:
                     diary_dialog.close()
 
                 self.daemon_process = None
+                self._chat_submit_fn = None
 
+            self._daemon_stop_expected = False
             self.is_listening = False
-            self.toggle_action.setText("▶️ Почати слухати")
+            self.toggle_action.setText("▶️ Увімкнути")
             self.status_action.setText("⚪ Статус: зупинено")
             self.update_icon()
+            self._set_chat_daemon_status("stopped")
+            # Reset face to asleep so it doesn't look ready while daemon is down
+            self._set_face_asleep()
 
             self.tray_icon.showMessage(
                 "Jarvis зупинено",
@@ -2190,9 +3116,11 @@ class JarvisSystemTray:
             debug_log("daemon stopped from desktop app", "desktop")
 
         except Exception as e:
+            self._daemon_stop_expected = False
             debug_log(f"failed to stop daemon: {e}", "desktop")
             self.log_signals.new_log.emit(f"❌ Failed to stop: {str(e)}\n")
         finally:
+            self._daemon_stop_expected = False
             # Ensure dialog is closed
             if diary_dialog:
                 diary_dialog.close()
@@ -2200,28 +3128,33 @@ class JarvisSystemTray:
     def check_daemon_status(self) -> None:
         """Check if the daemon process/thread is still running."""
         if self.is_bundled and self.daemon_thread:
-            # Check if QThread is still running
-            if self.daemon_thread.isFinished() and self.is_listening:
-                # Thread has terminated
-                self._on_daemon_finished()
-                self.tray_icon.showMessage(
-                    "Jarvis зупинено",
-                    "Процес голосового асистента несподівано завершився",
-                    QSystemTrayIcon.MessageIcon.Warning,
-                    3000
-                )
-                debug_log("daemon thread ended unexpectedly", "desktop")
+            worker = self.daemon_thread
+            if worker.isFinished():
+                unexpected = self.is_listening and not self._daemon_stop_expected
+                self._on_daemon_finished(worker)
+                if unexpected:
+                    self.tray_icon.showMessage(
+                        "Jarvis зупинено",
+                        "Процес голосового асистента несподівано завершився",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        3000
+                    )
+                    debug_log("daemon thread ended unexpectedly", "desktop")
         elif self.daemon_process:
             # Check if process is still alive
             poll = self.daemon_process.poll()
             if poll is not None:
                 # Process has terminated
                 self.daemon_process = None
+                self._chat_submit_fn = None
                 if self.is_listening:
                     self.is_listening = False
-                    self.toggle_action.setText("▶️ Почати слухати")
+                    self.toggle_action.setText("▶️ Увімкнути")
                     self.status_action.setText("⚪ Статус: зупинено")
                     self.update_icon()
+                    self._set_chat_daemon_status("crashed")
+                    # Reset face to asleep so it doesn't look ready while daemon is down
+                    self._set_face_asleep()
 
                     self.tray_icon.showMessage(
                         "Jarvis зупинено",
@@ -2231,6 +3164,8 @@ class JarvisSystemTray:
                     )
 
                     debug_log("daemon process ended unexpectedly", "desktop")
+
+        self._sync_voice_pause_controls()
 
     def quit_app(self, skip_diary: bool = False) -> None:
         """Quit the desktop app.
@@ -2275,20 +3210,183 @@ def _ollama_runtime_flags(cfg) -> tuple[bool, bool]:
     return ollama_needed, chat_on_ollama
 
 
+def _check_openai_compat_reachable(cfg, timeout_sec: float = 4.0) -> bool:
+    """True when the configured OpenAI-compatible server answers its model
+    listing. Used at startup to warn the user early if their local server
+    isn't running, since (unlike Ollama) Jarvis cannot start it for them."""
+    try:
+        from jarvis.llm import get_llm_backend
+        return bool(get_llm_backend(cfg).list_models(timeout_sec=timeout_sec))
+    except Exception:
+        return False
+
+
+def _build_unreachable_message(cfg) -> str:
+    """Build the message text for the unreachable server dialog,
+    without Qt dependencies so tests can verify it directly."""
+    base = (getattr(cfg, "llm_base_url", "") or "").strip() or "your configured server"
+    return (
+        f"⚠️ Jarvis не може з'єднатися з готовим LLM-сервером на {base}.\n\n"
+        "Переконайся, що твій локальний сервер (наприклад LM Studio, Ollama, "
+        "llama.cpp, vLLM) запущений із завантаженою моделлю, і Jarvis "
+        "з'єднається автоматично.\n\n"
+        "Можеш відкрити майстер налаштування, щоб змінити сервер, або закрити "
+        "це вікно й пізніше змінити налаштування через меню трея \u2192 LLM Provider."
+    )
+
+
+def _show_openai_unreachable_dialog(cfg, splash: QWidget) -> None:
+    """Suspend the startup splash while the warning or setup wizard is open."""
+    from PyQt6.QtWidgets import QMessageBox
+
+    dialog = QMessageBox()
+    dialog.setWindowTitle("Jarvis")
+    dialog.setText(_build_unreachable_message(cfg))
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    open_wizard_btn = dialog.addButton("🔧 Відкрити майстер налаштування", QMessageBox.ButtonRole.ActionRole)
+    dialog.addButton("Закрити", QMessageBox.ButtonRole.RejectRole)
+    splash_was_visible = splash.isVisible()
+    splash.hide()
+    QApplication.processEvents()
+    debug_log("startup splash hidden for server recovery dialog", "startup")
+    try:
+        dialog.exec()
+        if dialog.clickedButton() == open_wizard_btn:
+            _run_setup_wizard()
+    finally:
+        splash.setVisible(splash_was_visible)
+
+
+def _run_setup_wizard() -> bool:
+    """Create and show the SetupWizard modally. Returns True if accepted."""
+    try:
+        from desktop_app.setup_wizard import SetupWizard
+        wizard = SetupWizard()
+        wizard.show()
+        wizard.raise_()
+        wizard.activateWindow()
+        return wizard.exec() == wizard.DialogCode.Accepted
+    except Exception as e:
+        print(f"  ❌ Failed to create setup wizard: {e}", flush=True)
+        return False
+
+
+def _smoke_test_main() -> int:
+    """Smoke-test entry point for CI: verify Qt + daemon initialise without crashing.
+
+    Creates a minimal QApplication, runs the daemon init, and exits.
+    Returns 0 on success, 1 on failure.
+    """
+    import multiprocessing
+    multiprocessing.freeze_support()
+
+    configure_utf8_streams(sys)
+
+    # The smoke test never renders UI, so force Qt's offscreen platform on
+    # Linux regardless of whether xvfb supplies a $DISPLAY.  This keeps the
+    # CI gate focused on "does the bundle start / do imports resolve" instead
+    # of depending on the xcb platform plugin and its X11 system libraries.
+    if sys.platform == 'linux':
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+    try:
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
+    except Exception as exc:
+        print(f"❌ Qt initialisation failed: {exc}", flush=True)
+        traceback.print_exc()
+        return 1
+
+    print("✅ Qt initialised successfully", flush=True)
+
+    try:
+        # Import inside the try so a missing/broken bundled dependency
+        # (e.g. a faster_whisper / ctranslate2 native lib) surfaces as a
+        # clean "Daemon initialisation failed" instead of an uncaught
+        # traceback with a mysterious exit code 1.
+        from jarvis.daemon import main as daemon_main
+        daemon_main(smoke_test=True)
+    except Exception as exc:
+        print(f"❌ Daemon initialisation failed: {exc}", flush=True)
+        traceback.print_exc()
+        return 1
+
+    print("SMOKE_TEST_PASSED", flush=True)
+    return 0
+
+
+class SetupCheckWorker(KeepAliveWorker):
+    """Worker thread to check setup status without blocking the UI.
+
+    Inherits ``KeepAliveWorker`` so dropping the local reference after the
+    check completes can never destroy a running QThread ("Fatal Python
+    error: Aborted" — #584/#575/#576). The completion signal is named
+    ``check_done`` so it does not shadow QThread's built-in ``finished``.
+    """
+
+    check_done = pyqtSignal(bool)  # Emits True if setup wizard needed
+
+    def run(self):
+        try:
+            # Lazy import: app.py keeps setup_wizard loading deferred past
+            # crash-logging setup, so resolve it from the worker thread.
+            from desktop_app.setup_wizard import should_show_setup_wizard
+            result = should_show_setup_wizard()
+            self.check_done.emit(result)
+        except Exception as e:
+            print(f"  ❌ Setup check failed: {e}", flush=True)
+            # On error, show wizard to let user fix issues
+            self.check_done.emit(True)
+
+
+class _LLMReachWorker(KeepAliveWorker):
+    """Worker thread that probes the configured OpenAI-compatible server.
+
+    Emits via ``check_done`` — never by shadowing QThread's built-in
+    ``finished`` (the keep-alive registry relies on ``finished`` to know
+    when releasing the worker is safe).
+    """
+
+    check_done = pyqtSignal(bool)
+
+    def __init__(self, provider_cfg):
+        super().__init__()
+        self.provider_cfg = provider_cfg
+
+    def run(self):
+        self.check_done.emit(_check_openai_compat_reachable(self.provider_cfg))
+
+
+class ServerCheckWorker(KeepAliveWorker):
+    """Worker thread to check Ollama server status without blocking the UI."""
+
+    # Named check_done so it does not shadow QThread's built-in finished.
+    check_done = pyqtSignal(bool, object)  # Emits (is_running, version)
+
+    def run(self):
+        try:
+            # Lazy import: resolves the Ollama helpers from the worker thread.
+            from desktop_app.setup_wizard import check_ollama_server
+            running, ver = check_ollama_server()
+            self.check_done.emit(running, ver)
+        except Exception as e:
+            print(f"  ❌ Server check failed: {e}", flush=True)
+            self.check_done.emit(False, None)
+
+
 def main() -> int:
     """Main entry point for the desktop app."""
-    # Fix Windows console encoding for Unicode/emoji characters
-    # Only for non-frozen apps - frozen apps redirect stdout to crash log
+    # Smoke-test fast path: runs before any UI, crash logging, or setup checks.
+    if "--smoke-test" in set(sys.argv[1:]):
+        return _smoke_test_main()
+
+    # Source consoles share the same Unicode setup as the daemon and smoke gate.
     if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
-        try:
-            import io
-            # Only wrap if stdout has a proper binary buffer
-            if hasattr(sys.stdout, 'buffer') and hasattr(sys.stdout.buffer, 'write'):
-                sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-            if hasattr(sys.stderr, 'buffer') and hasattr(sys.stderr.buffer, 'write'):
-                sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-        except Exception:
-            pass
+        configure_utf8_streams(sys)
 
     # Required for PyInstaller: must be called before any multiprocessing
     # Without this, bundled apps can spawn infinite copies of themselves
@@ -2397,7 +3495,6 @@ def main() -> int:
         print("  Loading setup wizard module...", flush=True)
         try:
             from desktop_app.setup_wizard import (
-                should_show_setup_wizard, SetupWizard,
                 check_ollama_server, check_ollama_cli,
                 get_required_models, check_installed_models,
                 resolve_ollama_path,
@@ -2405,25 +3502,11 @@ def main() -> int:
             print("  Setup wizard module loaded successfully", flush=True)
         except Exception as e:
             print(f"  ❌ Failed to load setup wizard: {e}", flush=True)
-            import traceback
             traceback.print_exc()
             raise
 
         # Run setup check in background thread to keep splash animation alive
-        from PyQt6.QtCore import QThread, pyqtSignal, QEventLoop
-
-        class SetupCheckWorker(QThread):
-            """Worker thread to check setup status without blocking UI."""
-            finished = pyqtSignal(bool)  # Emits True if setup wizard needed
-
-            def run(self):
-                try:
-                    result = should_show_setup_wizard()
-                    self.finished.emit(result)
-                except Exception as e:
-                    print(f"  ❌ Setup check failed: {e}", flush=True)
-                    # On error, show wizard to let user fix issues
-                    self.finished.emit(True)
+        from PyQt6.QtCore import QEventLoop
 
         setup_check_result = [None]  # Use list to allow modification in closure
 
@@ -2431,32 +3514,23 @@ def main() -> int:
             setup_check_result[0] = needs_wizard
 
         worker = SetupCheckWorker()
-        worker.finished.connect(on_setup_check_done)
+        worker.check_done.connect(on_setup_check_done)
         worker.start()
 
         # Use QEventLoop to wait while keeping UI fully responsive
         # This allows the splash animation to run smoothly
         loop = QEventLoop()
-        worker.finished.connect(loop.quit)
+        worker.check_done.connect(loop.quit)
         loop.exec()
 
         if setup_check_result[0]:
-            # Hide splash while wizard is shown
             splash.hide()
+            app.processEvents()
             print("🔧 Setup required - launching setup wizard...", flush=True)
-            wizard = SetupWizard()
-            # Ensure wizard is visible and has focus (prevents window manager issues)
-            wizard.show()
-            wizard.raise_()
-            wizard.activateWindow()
-            result = wizard.exec()
-
-            if result != wizard.DialogCode.Accepted:
+            if not _run_setup_wizard():
                 print("Setup wizard cancelled - exiting", flush=True)
                 return 0
-
             print("✅ Setup wizard completed successfully", flush=True)
-            # Show splash again after wizard
             splash.show()
             splash.set_status("Setup complete!")
             app.processEvents()
@@ -2469,14 +3543,36 @@ def main() -> int:
         # embeddings run on Ollama we just make sure the server is up.
         try:
             from jarvis.config import load_settings as _load_provider_settings
-            _ollama_needed, _chat_on_ollama = _ollama_runtime_flags(
-                _load_provider_settings()
-            )
+            _provider_cfg = _load_provider_settings()
+            _ollama_needed, _chat_on_ollama = _ollama_runtime_flags(_provider_cfg)
         except Exception:
+            _provider_cfg = None
             _ollama_needed, _chat_on_ollama = True, True
 
         if not _ollama_needed:
             print("🔌 OpenAI-compatible provider configured: skipping Ollama startup checks", flush=True)
+
+            # We can't start a third-party server the way we start Ollama, so
+            # check it is reachable and warn early if it isn't — otherwise the
+            # user only finds out when their first request silently fails.
+            splash.set_status("Checking your LLM server...")
+            app.processEvents()
+
+            _reach = [True]
+            _reach_worker = _LLMReachWorker(_provider_cfg)
+            _reach_worker.check_done.connect(lambda ok: _reach.__setitem__(0, ok))
+            _reach_loop = QEventLoop()
+            _reach_worker.check_done.connect(_reach_loop.quit)
+            _reach_worker.start()
+            _reach_loop.exec()
+
+            if not _reach[0]:
+                print("⚠️ LLM server not reachable at startup", flush=True)
+                _show_openai_unreachable_dialog(_provider_cfg, splash)
+
+        # Default ownership: not started by us. Re-assigned below if Jarvis
+        # launches its own Ollama server process.
+        ollama_runtime_ownership = OllamaRuntimeOwnership()
 
         if _ollama_needed:
             # Even if setup was completed before, verify Ollama server is actually running
@@ -2485,18 +3581,6 @@ def main() -> int:
             app.processEvents()
 
             # Run server check in background thread to keep splash animation alive
-            class ServerCheckWorker(QThread):
-                """Worker thread to check Ollama server status without blocking UI."""
-                finished = pyqtSignal(bool, object)  # Emits (is_running, version)
-
-                def run(self):
-                    try:
-                        running, ver = check_ollama_server()
-                        self.finished.emit(running, ver)
-                    except Exception as e:
-                        print(f"  ❌ Server check failed: {e}", flush=True)
-                        self.finished.emit(False, None)
-
             server_check_result = [None, None]  # [is_running, version]
 
             def on_server_check_done(running: bool, ver):
@@ -2504,12 +3588,12 @@ def main() -> int:
                 server_check_result[1] = ver
 
             server_worker = ServerCheckWorker()
-            server_worker.finished.connect(on_server_check_done)
+            server_worker.check_done.connect(on_server_check_done)
             server_worker.start()
 
             # Use QEventLoop to wait while keeping UI fully responsive
             server_loop = QEventLoop()
-            server_worker.finished.connect(server_loop.quit)
+            server_worker.check_done.connect(server_loop.quit)
             server_loop.exec()
 
             is_running, version = server_check_result
@@ -2529,6 +3613,7 @@ def main() -> int:
 
                 # Try to start Ollama server
                 ollama_process = None
+                ollama_launch_method = ""
                 try:
                     if sys.platform == "darwin":
                         # On macOS, try to open the Ollama app first
@@ -2539,6 +3624,7 @@ def main() -> int:
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL
                             )
+                            ollama_launch_method = "macos_app"
                         except Exception as e:
                             # Fall back to running serve command
                             print(f"  ⚠️ Ollama.app not found ({e}), trying serve command...", flush=True)
@@ -2548,6 +3634,7 @@ def main() -> int:
                                 stderr=subprocess.DEVNULL,
                                 start_new_session=True
                             )
+                            ollama_launch_method = "serve"
                     elif sys.platform == "win32":
                         # On Windows, hide the console window
                         print(f"  🪟 Starting Ollama server: {ollama_path} serve", flush=True)
@@ -2555,8 +3642,9 @@ def main() -> int:
                             [ollama_path, "serve"],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
                         )
+                        ollama_launch_method = "serve"
                     else:
                         # On Linux and other platforms
                         print(f"  🐧 Starting Ollama server: {ollama_path} serve", flush=True)
@@ -2566,10 +3654,27 @@ def main() -> int:
                             stderr=subprocess.DEVNULL,
                             start_new_session=True
                         )
+                        ollama_launch_method = "serve"
+
+                    ollama_runtime_ownership = OllamaRuntimeOwnership(
+                        started_by_jarvis=True,
+                        launch_method=ollama_launch_method,
+                        process=ollama_process,
+                    )
+                    debug_log(
+                        f"Ollama runtime launched by desktop app via {ollama_launch_method}",
+                        "desktop",
+                    )
 
                     # Verify the process started
-                    if ollama_process and ollama_process.poll() is not None:
+                    if (
+                        ollama_process
+                        and ollama_launch_method != "macos_app"
+                        and ollama_process.poll() is not None
+                    ):
                         print(f"  ❌ Ollama process exited immediately with code {ollama_process.returncode}", flush=True)
+                    elif ollama_launch_method == "macos_app":
+                        print("  ✅ Ollama.app launch requested", flush=True)
                     else:
                         print(f"  ✅ Ollama process started (PID: {ollama_process.pid if ollama_process else 'unknown'})", flush=True)
 
@@ -2598,8 +3703,26 @@ def main() -> int:
                         app.processEvents()
 
                     if not is_running:
-                        print("⚠️ Ollama server failed to start within timeout", flush=True)
-                        # Don't block startup - daemon will handle connection errors
+                        # One final check — the server may have started between
+                        # the last poll and the timeout decision.
+                        is_running, version = check_ollama_server()
+                        if not is_running:
+                            print("⚠️ Ollama server failed to start within timeout", flush=True)
+                            splash.hide()
+                            app.processEvents()
+                            if not _run_setup_wizard():
+                                print("Setup wizard cancelled - exiting", flush=True)
+                                return 0
+                            # Re-check after the wizard in case the user fixed
+                            # the issue (e.g. started Ollama manually).
+                            is_running, version = check_ollama_server()
+                            if not is_running:
+                                print("⚠️ Server still unreachable after setup wizard", flush=True)
+                                return 0
+                            print(f"✅ Ollama server is running (version {version})", flush=True)
+                            splash.show()
+                            splash.set_status("Ollama configured!")
+                            app.processEvents()
                 except Exception as e:
                     print(f"⚠️ Failed to start Ollama: {e}", flush=True)
                     # Continue anyway - user may start Ollama manually
@@ -2618,32 +3741,16 @@ def main() -> int:
             required_models = get_required_models()
             installed_models = check_installed_models(resolve_ollama_path())
 
-            # Normalize model names for comparison (remove :latest suffix)
-            def normalize_model(name: str) -> str:
-                return name.split(":")[0] if ":" in name and name.endswith(":latest") else name
-
-            installed_normalized = {normalize_model(m) for m in installed_models}
-            missing_models = [
-                m for m in required_models
-                if normalize_model(m) not in installed_normalized and m not in installed_models
-            ]
+            missing_models = missing_ollama_models(required_models, installed_models)
 
             if missing_models and _chat_on_ollama:
-                # Chat runs on Ollama: the setup wizard lets the user pick and
-                # install the chat model along with the embed + judge models.
                 splash.hide()
+                app.processEvents()
                 print(f"⚠️ Missing required models: {missing_models}", flush=True)
                 print("🔧 Opening setup wizard to install missing models...", flush=True)
-                wizard = SetupWizard()
-                wizard.show()
-                wizard.raise_()
-                wizard.activateWindow()
-                result = wizard.exec()
-
-                if result != wizard.DialogCode.Accepted:
+                if not _run_setup_wizard():
                     print("Setup wizard cancelled - exiting", flush=True)
                     return 0
-
                 print("✅ Model installation complete", flush=True)
                 splash.show()
                 splash.set_status("Models installed!")
@@ -2663,25 +3770,42 @@ def main() -> int:
             else:
                 print("✅ All required models are installed", flush=True)
 
+        # VRAM check: warn if the configured chat model exceeds available GPU memory.
+        # Runs on Windows (DXGI) and any platform with nvidia-smi.
         if _chat_on_ollama:
-            # Check if the user is on an unsupported chat model. Only meaningful
-            # on the Ollama path — an OpenAI-compatible model name is not in the
-            # Ollama catalogue and must not be flagged here.
-            splash.set_status("Checking model compatibility...")
-            unsupported_model = check_model_support()
-            if unsupported_model:
+            try:
+                from jarvis.utils.vram import detect_total_vram_mb, format_vram_warning
+                _vram_mb = detect_total_vram_mb()
+                if _vram_mb is not None:
+                    _chat_model = getattr(_provider_cfg, "llm_chat_model", "") if _provider_cfg else ""
+                    if not _chat_model:
+                        _chat_model = getattr(cfg, "ollama_chat_model", "gemma4:e2b")
+                    _warn = format_vram_warning(_vram_mb, _chat_model)
+                    if _warn:
+                        print(f"  {_warn}", flush=True)
+                        splash.set_status("⚠️ Low VRAM detected — consider a smaller model")
+                        app.processEvents()
+            except Exception as exc:
+                debug_log(f"Startup VRAM check failed: {exc}", "vram")
+
+        try:
+            _provider_cfg = _load_provider_settings()
+        except Exception as exc:
+            _provider_cfg = None
+            debug_log(f"Model recommendation settings unavailable: {exc}", "desktop")
+
+        if _provider_cfg is not None:
+            splash.set_status("Checking model recommendations...")
+            unlisted_models = check_model_support(_provider_cfg)
+            if unlisted_models:
                 splash.hide()
-                print(f"⚠️ Unsupported model detected: {unsupported_model}", flush=True)
-                if show_unsupported_model_dialog(unsupported_model):
-                    # User wants to open setup wizard
-                    print("🔧 Opening setup wizard to change model...", flush=True)
-                    wizard = SetupWizard()
-                    wizard.show()
-                    wizard.raise_()
-                    wizard.activateWindow()
-                    result = wizard.exec()
-                    if result != wizard.DialogCode.Accepted:
-                        print("Setup wizard cancelled - exiting", flush=True)
+                roles = ", ".join(unlisted_models)
+                print(f"⚠️ Models outside the recommended list: {roles}", flush=True)
+                debug_log(f"Model recommendation advice shown for {roles}", "desktop")
+                if show_unsupported_model_dialog(unlisted_models, _provider_cfg):
+                    print("🔧 Opening setup wizard to change models...", flush=True)
+                    if not _run_setup_wizard():
+                        print("⚠️ Setup wizard cancelled, exiting", flush=True)
                         return 0
                 splash.show()
                 splash.set_status("Model check complete!")
@@ -2689,16 +3813,24 @@ def main() -> int:
 
         splash.set_status("Loading Jarvis...")
         print("Initializing JarvisSystemTray...", flush=True)
-        tray_instance = JarvisSystemTray()
+        tray_instance = JarvisSystemTray(
+            ollama_runtime_ownership=ollama_runtime_ownership,
+        )
         print("JarvisSystemTray initialized successfully", flush=True)
 
-        # Always auto-start listening (logs will be shown via start_daemon)
+        # Always auto-start listening
         splash.set_status("Starting voice assistant...")
         print("🚀 Auto-starting Jarvis listener...", flush=True)
         tray_instance.start_daemon()
 
         # Close splash screen
         splash.close_splash()
+
+        # Open the log and face windows once at launch. start_daemon and
+        # stop_daemon never change window visibility (the tray menu's
+        # View Logs / Show Face actions are the only controls after this),
+        # so the launch windows are opened here explicitly.
+        tray_instance.show_launch_windows()
 
         if crash_log_file:
             # Show notification with log file location
@@ -2725,11 +3857,11 @@ def main() -> int:
 
             msg = QMessageBox()
             msg.setIcon(QMessageBox.Icon.Critical)
-            msg.setWindowTitle("Jarvis Desktop App Error")
-            msg.setText("Failed to start Jarvis Desktop App")
+            msg.setWindowTitle("Помилка застосунку Jarvis")
+            msg.setText("Не вдалося запустити застосунок Jarvis")
             msg.setDetailedText(str(e) + "\n\n" + traceback.format_exc())
             if crash_log_file:
-                msg.setInformativeText(f"Check log file at:\n{crash_log_file}")
+                msg.setInformativeText(f"Перевір файл лога:\n{crash_log_file}")
             msg.exec()
         except Exception:
             # Can't show dialog, error is already logged
@@ -2744,4 +3876,3 @@ if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
     sys.exit(main())
-

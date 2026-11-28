@@ -63,12 +63,12 @@ class MediaControlTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Control media playback and volume on the user's computer: "
-            "play/pause, next or previous track, volume up/down, and mute. "
-            "Use for 'pause the music', 'наступна пісня', 'зроби гучніше', "
-            "'вимкни звук', 'mute' requests. Sends OS media keys to the "
-            "active media session (Spotify, browser, system player). Pass "
-            "action; volume actions accept steps (default 5 presses)."
+            "Керування відтворенням і гучністю на комп'ютері: пауза/продовжити, "
+            "наступна/попередня доріжка, гучніше/тихіше, вимкнути звук. "
+            "Використовуй для 'пауза', 'наступна пісня', 'зроби гучніше', 'вимкни звук'. "
+            "Надсилає системні медіа-клавіші активній сесії (Spotify, браузер, "
+            "системний плеєр). Передай action; для гучності можна вказати steps "
+            "(типово 5 натискань)."
         )
 
     @property

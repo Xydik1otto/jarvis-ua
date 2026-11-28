@@ -35,7 +35,7 @@ _STOPWORDS = {
 def _content_words(text: str) -> set[str]:
     # \w with UNICODE (default in Py3) matches letters in any script —
     # Latin, Cyrillic, CJK, Arabic, Hebrew, etc. Keeps Jarvis language-agnostic
-    # per CLAUDE.md. Digit-only runs are excluded by the stopword-style filter.
+    # per AGENTS.md. Digit-only runs are excluded by the stopword-style filter.
     words = re.findall(r"\w{3,}", (text or "").lower(), flags=re.UNICODE)
     return {w for w in words if w not in _STOPWORDS and not w.isdigit()}
 

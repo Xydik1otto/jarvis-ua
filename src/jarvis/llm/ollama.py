@@ -1,27 +1,46 @@
-"""Ollama implementation of :class:`LLMBackend`.
+"""Ollama HTTP transport for chat, native tools and embeddings.
 
-This module owns the original behaviour of the previous flat
-``src/jarvis/llm.py``: HTTP calls against ``/api/chat``,
-``/api/embeddings`` and ``/api/tags``, native tool calling with the
-``tools`` parameter (Ollama 0.4+), and the same fail-soft error
-handling (return ``None`` on timeouts / connection errors;
-:class:`ToolsNotSupportedError` on HTTP 400 with tools).
-
-Nothing about the wire shape, defaults, or response parsing has
-changed in this PR — the file is the previous implementation reshaped
-into a class so future PRs can drop in OpenAI-compatible and
-Anthropic-compatible siblings without touching call sites.
+Chat requests use local Ollama endpoints, optional reasoning controls and
+prompt caching. Responses expose assistant content separately from reasoning.
+Timeouts and unavailable services fail softly; unsupported native tools raise
+``ToolsNotSupportedError`` for the reply engine's text-based fallback.
 """
 
 from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 import json
+import time
 import requests
 
 from ..debug import debug_log
 from ..game_mode import is_active as _game_active
-from .backend import LLMBackend, ToolsNotSupportedError
+from . import http
+from .errors import is_timeout_error
+from .streaming import check_stream_deadline, iter_stream_lines
+from .backend import (
+    LLMBackend, ToolsNotSupportedError, response_is_incomplete,
+    strip_nonstandard_message_fields,
+)
+
+
+def check_version(base_url: str, timeout: float = 5.0) -> tuple[bool, str | None]:
+    """Probe ``GET /api/version`` and return ``(True, version_str)`` if the
+    endpoint responds as an Ollama server, or ``(False, None)`` on failure or
+    non-Ollama response."""
+    try:
+        with http.get(f"{base_url}/api/version", timeout=timeout) as resp:
+            if resp.status_code != 200:
+                return False, None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return False, None
+            version = data.get("version")
+            if not isinstance(version, str) or not version:
+                return False, None
+            return True, version
+    except Exception:
+        return False, None
 
 
 def extract_text_from_response(data: Dict[str, Any]) -> Optional[str]:
@@ -57,6 +76,16 @@ def extract_text_from_response(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _thinking_level(chat_model: str, thinking: bool | str) -> bool | str:
+    """Translate boolean controls to GPT-OSS's supported reasoning levels."""
+    model_name = chat_model.rsplit("/", 1)[-1].partition(":")[0]
+    if model_name.casefold() == "gpt-oss" and isinstance(thinking, bool):
+        level = "high" if thinking else "low"
+        debug_log(f"GPT-OSS reasoning level: {level}", "llm")
+        return level
+    return thinking
+
+
 class OllamaBackend(LLMBackend):
     """:class:`LLMBackend` implementation that talks to a local Ollama server."""
 
@@ -78,6 +107,7 @@ class OllamaBackend(LLMBackend):
         thinking: bool = False,
         num_ctx: int = 4096,
         temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> Optional[str]:
         """Direct LLM call without temporal context, location, or other
         ``ask_coach`` features.
@@ -93,6 +123,11 @@ class OllamaBackend(LLMBackend):
         creativity — Ollama defaults to ~0.8 otherwise, which can
         flake small models on rule-following tasks (e.g. the knowledge
         extractor's banned-form list).
+
+        ``max_tokens`` maps to Ollama's ``num_predict``, capping the
+        total generated tokens (including reasoning). Essential for
+        classification calls where small reasoning models otherwise
+        loop endlessly.
         """
         messages = [
             {"role": "system", "content": system_prompt},
@@ -102,23 +137,29 @@ class OllamaBackend(LLMBackend):
         options: Dict[str, Any] = {"num_ctx": num_ctx}
         if temperature is not None:
             options["temperature"] = temperature
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
 
         payload: Dict[str, Any] = {
             "model": chat_model,
             "messages": messages,
             "stream": False,
+            "cache_prompt": True,
             "options": options,
-            "think": thinking,
+            "think": _thinking_level(chat_model, thinking),
         }
 
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/api/chat", json=payload, timeout=timeout_sec
             ) as resp:
                 resp.raise_for_status()
                 data = resp.json()
 
             if isinstance(data, dict):
+                if response_is_incomplete(data):
+                    debug_log("OllamaBackend.direct: incomplete generation", "llm")
+                    return None
                 content = extract_text_from_response(data)
                 if isinstance(content, str) and content.strip():
                     return content
@@ -130,7 +171,7 @@ class OllamaBackend(LLMBackend):
             debug_log(f"OllamaBackend.direct: timeout after {timeout_sec}s", "llm")
             return None
         except Exception as e:
-            debug_log(f"OllamaBackend.direct: request failed — {e}", "llm")
+            debug_log(f"OllamaBackend.direct: request failed ({type(e).__name__})", "llm")
             return None
 
         return None
@@ -148,7 +189,7 @@ class OllamaBackend(LLMBackend):
         received. Returns the complete response text, or ``None`` on
         error / empty stream.
 
-        Uses ``with requests.post(...)`` so the streaming response (and
+        Uses ``with http.post(...)`` so the streaming response (and
         the underlying TCP connection) is released even if iteration
         exits early via an exception or the caller stops consuming.
         Without this, an aborted stream pinned the connection until GC,
@@ -164,12 +205,14 @@ class OllamaBackend(LLMBackend):
             "model": chat_model,
             "messages": messages,
             "stream": True,
+            "cache_prompt": True,
             "options": {"num_ctx": 4096},
-            "think": thinking,
+            "think": _thinking_level(chat_model, thinking),
         }
 
+        deadline = time.monotonic() + timeout_sec
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/api/chat",
                 json=payload,
                 timeout=timeout_sec,
@@ -178,7 +221,7 @@ class OllamaBackend(LLMBackend):
                 resp.raise_for_status()
 
                 full_response: List[str] = []
-                for line in resp.iter_lines():
+                for line in iter_stream_lines(resp, deadline):
                     if line:
                         try:
                             data = json.loads(line)
@@ -191,10 +234,12 @@ class OllamaBackend(LLMBackend):
                         except json.JSONDecodeError:
                             continue
 
+                check_stream_deadline(deadline)
                 result = "".join(full_response)
                 return result if result.strip() else None
 
         except requests.exceptions.Timeout:
+            debug_log(f"ollama streaming: timeout after {timeout_sec}s", "llm")
             return None
         except Exception:
             return None
@@ -218,10 +263,12 @@ class OllamaBackend(LLMBackend):
         models like ``gemma4:e2b`` then fall back to pre-trained
         ``tool_code`` scaffolding instead of producing valid tool calls.
         """
+        sanitised = strip_nonstandard_message_fields(messages)
         payload: Dict[str, Any] = {
             "model": chat_model,
-            "messages": messages,
+            "messages": sanitised,
             "stream": False,
+            "cache_prompt": True,
             "options": {"num_ctx": 8192},
             "think": thinking,
         }
@@ -229,14 +276,25 @@ class OllamaBackend(LLMBackend):
         # request-level fields (``keep_alive``, ``format``, ``think``); the
         # rest fold into the sampling-options dict. The split lets callers
         # pin per-request keep-alive without learning Ollama's wire shape.
+        # ``max_tokens`` is the canonical generation cap across backends —
+        # translate it to Ollama's ``num_predict`` so callers don't need to
+        # know which knob each server speaks.
         if extra_options and isinstance(extra_options, dict):
             for key, value in extra_options.items():
                 if key in {"keep_alive", "format", "think"}:
                     payload[key] = value
+                elif key == "max_tokens":
+                    payload["options"]["num_predict"] = int(value)
                 elif key == "options" and isinstance(value, dict):
-                    payload["options"].update(value)
+                    for inner_key, inner_value in value.items():
+                        if inner_key == "max_tokens":
+                            payload["options"]["num_predict"] = int(inner_value)
+                        else:
+                            payload["options"][inner_key] = inner_value
                 else:
                     payload["options"][key] = value
+
+        payload["think"] = _thinking_level(chat_model, payload["think"])
 
         # While a game is running, unload the model right after this call so it
         # doesn't hold VRAM the game needs. A caller-supplied keep_alive wins.
@@ -247,7 +305,7 @@ class OllamaBackend(LLMBackend):
             payload["tools"] = tools
 
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/api/chat", json=payload, timeout=timeout_sec
             ) as resp:
                 resp.raise_for_status()
@@ -255,9 +313,13 @@ class OllamaBackend(LLMBackend):
             if isinstance(data, dict):
                 return data
         except requests.exceptions.Timeout:
-            print("  ⏱️ LLM request timed out", flush=True)
+            print(f"  ⏱️ LLM request timed out (configured timeout: {timeout_sec:g}s)", flush=True)
             return None
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as exc:
+            if is_timeout_error(exc):
+                debug_log("chat response read timed out (wrapped transport timeout)", "llm")
+                print(f"  ⏱️ LLM request timed out (configured timeout: {timeout_sec:g}s)", flush=True)
+                return None
             # Bubble out so callers (e.g. the intent judge) can distinguish
             # "server unreachable" from a transient error and apply their own
             # back-off policy.
@@ -287,16 +349,16 @@ class OllamaBackend(LLMBackend):
     ) -> Optional[List[float]]:
         """Embed ``text`` via Ollama's ``/api/embeddings``."""
         try:
-            resp = requests.post(
+            with http.post(
                 f"{self._base_url}/api/embeddings",
                 json={"model": model, "prompt": text},
                 timeout=timeout_sec,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            vec = data.get("embedding")
-            if isinstance(vec, list):
-                return [float(x) for x in vec]
+            ) as resp:
+                resp.raise_for_status()
+                data = resp.json()
+                vec = data.get("embedding")
+                if isinstance(vec, list):
+                    return [float(x) for x in vec]
         except Exception:
             return None
         return None
@@ -304,24 +366,36 @@ class OllamaBackend(LLMBackend):
     def list_models(self, timeout_sec: float = 5.0) -> List[str]:
         """List installed Ollama models via ``GET /api/tags``."""
         try:
-            resp = requests.get(f"{self._base_url}/api/tags", timeout=timeout_sec)
-            resp.raise_for_status()
-            data = resp.json()
-            models = data.get("models", []) if isinstance(data, dict) else []
-            names: List[str] = []
-            for m in models:
-                if isinstance(m, dict):
-                    name = m.get("name")
-                    if isinstance(name, str) and name:
-                        names.append(name)
-            return names
+            with http.get(f"{self._base_url}/api/tags", timeout=timeout_sec) as resp:
+                resp.raise_for_status()
+                data = resp.json()
+                models = data.get("models", []) if isinstance(data, dict) else []
+                names: List[str] = []
+                for m in models:
+                    if isinstance(m, dict):
+                        name = m.get("name")
+                        if isinstance(name, str) and name:
+                            names.append(name)
+                return names
         except Exception:
             return []
 
-    def warm_up(self, model: str, timeout_sec: float = 60.0) -> bool:
-        """Issue a minimal ``/api/generate`` request so Ollama loads ``model``
-        into resident memory with a 30-minute ``keep_alive``. Best-effort:
-        errors are swallowed so callers never crash on warmup failure."""
+    def warm_up(
+        self,
+        model: str,
+        timeout_sec: float = 60.0,
+        keep_alive: str = "30m",
+    ) -> bool:
+        """Probe ``/api/version`` to verify the server is Ollama, then issue a
+        minimal ``/api/chat`` request so it loads ``model`` into resident memory
+        for the requested ``keep_alive`` duration. The chat-endpoint warmup
+        exercises the full inference pipeline (JIT compilation, KV-cache
+        allocation) that an empty ``/api/generate`` would not trigger,
+        preventing a timeout on the first real intent-judge or reply-engine
+        call. ``keep_alive`` is caller-supplied so low power mode can ask for a
+        short residency instead of holding the model for half an hour.
+        Best-effort: errors are swallowed so callers never crash on warmup
+        failure."""
         if not self._base_url or not model:
             return False
         # Don't page a model into VRAM while a game is running — game mode
@@ -329,17 +403,29 @@ class OllamaBackend(LLMBackend):
         if _game_active():
             return True
         try:
-            resp = requests.post(
-                f"{self._base_url}/api/generate",
+            # Verify the server is actually Ollama before warming up —
+            # a non-Ollama HTTP server on the same port could return 200
+            # to a chat POST and produce a false positive.
+            version_to = min(timeout_sec, 5.0)
+            ok, _ = check_version(self._base_url, timeout=version_to)
+            if not ok:
+                return False
+
+            remaining = max(1.0, timeout_sec - version_to)
+            with http.post(
+                f"{self._base_url}/api/chat",
                 json={
                     "model": model,
-                    "prompt": "",
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful assistant."},
+                        {"role": "user", "content": "ping"},
+                    ],
                     "stream": False,
-                    "keep_alive": "30m",
-                    "options": {"num_predict": 1},
+                    "keep_alive": keep_alive,
+                    "options": {"num_predict": 1, "temperature": 0.0},
                 },
-                timeout=timeout_sec,
-            )
-            return resp.status_code == 200
+                timeout=remaining,
+            ) as resp:
+                return resp.status_code == 200
         except Exception:
             return False

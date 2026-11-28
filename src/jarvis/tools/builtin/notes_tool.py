@@ -187,16 +187,15 @@ class NotesTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Save voice notes, manage a to-do task list and a shopping list. "
-            "Use for ANY note-taking, task or shopping request: 'запиши "
-            "нотатку', 'додай хліб у список покупок', 'мої задачі', 'відміть "
-            "задачу як виконану', 'save a note that I have a meeting at 3', "
-            "'what is on my shopping list', 'mark the milk task as done'. "
-            "Actions: add_note (text), list_notes, delete_note (note_id), "
+            "Голосові нотатки, список задач і список покупок. Використовуй для "
+            "БУДЬ-ЯКИХ нотаток, задач чи покупок: 'запиши нотатку', 'додай хліб "
+            "у список покупок', 'мої задачі', 'відміть задачу як виконану', "
+            "'збережи нотатку: зустріч о 15:00', 'що в списку покупок'. "
+            "Дії: add_note (text), list_notes, delete_note (note_id), "
             "add_todo (text), list_todos, complete_todo (todo_id), "
             "add_shopping (text), list_shopping, remove_shopping (item_id), "
-            "clear_list (list_name='shopping' or 'todos'). Notes are kept "
-            "separately from tasks; shopping is its own list."
+            "clear_list (list_name='shopping' або 'todos'). Нотатки, задачі та "
+            "покупки зберігаються окремо."
         )
 
     @property
@@ -285,7 +284,7 @@ class NotesTool(Tool):
         context.user_print(f"📝 Записано: {entry['text']}")
         return ToolExecutionResult(
             success=True,
-            data={id_label: entry},
+            result_metadata={id_label: entry},
             reply_text=f"Saved (id {entry['id']}): {entry['text']}",
         )
 

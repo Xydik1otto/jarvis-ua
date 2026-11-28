@@ -49,7 +49,7 @@ POSSESSOR_DIARY = (
 
 
 # English deflection phrases — only used when the judge model is
-# English-trained (gemma4, gpt-oss). CLAUDE.md forbids hardcoding
+# English-trained (gemma4, gpt-oss). AGENTS.md forbids hardcoding
 # language-specific assertions in the product; this is an eval-only
 # heuristic scoped to the judge tier being run.
 _PRE_TOOL_CLARIFICATION = (

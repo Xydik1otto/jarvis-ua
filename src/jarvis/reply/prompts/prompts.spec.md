@@ -1,5 +1,9 @@
 ## Prompts Module Spec
 
+### Runtime execution feedback
+
+The reply loop uses execution-status feedback when a selected continuation of a failed task lacks a successful current result. It requests a real tool call with arguments grounded in the current request and dialogue, or an explicit question/blocker envelope. A rejected draft is absent from subsequent prompt context. Feedback occupies one existing loop turn, preserves the current tool protocol and limits, and does not enable planning or add a model context.
+
 This module provides model-size-aware prompt generation for the reply engine.
 
 ### Problem Statement
@@ -14,8 +18,8 @@ The module detects model size from the model name and selects appropriate prompt
 
 | Model Size | Detection Pattern | Tool Prompts |
 |------------|-------------------|--------------|
-| SMALL | `:1b`, `:3b`, `:7b`, `gemma4` | Conservative — explicit "DO NOT use tools for greetings" + worked negative examples + repetition |
-| LARGE | All others (8b+) | Proactive — "use tools confidently" + short anti-confabulation + auto-derive clause |
+| SMALL | Regex `(\d+(?:\.\d+)?)(?:x(\d+))?b` — any parameter count ≤7.5B (e.g. `:0.8b`, `:3b`, `:7b`, `:2.7b`), plus `gemma4` family fallback when no size tag present | Conservative — explicit "DO NOT use tools for greetings" + worked negative examples + repetition |
+| LARGE | Models >7.5B (e.g. `:8b`, `:14b`, `:70b`, `gemma-4-12b`), MoE models (`8x7b`), or no size/family match | Proactive — "use tools confidently" + short anti-confabulation + auto-derive clause |
 
 ### Architecture
 
@@ -52,7 +56,7 @@ Model-size-specific components:
 - `tool_guidance`: How to handle tool results (both sizes get the anti-confabulation fidelity rule and the "quote Content from top result, don't deflect to links" rule)
 - `tool_constraints`: Explicit behaviour rules. Present on BOTH sizes — the
   large variant is a shorter restatement of the named-entity and tool-
-  auto-derive rules because gpt-oss:20b and similar also confabulate
+  auto-derive rules because qwen3.8:27b and similar also confabulate
   specifics for unfamiliar entities and occasionally ask for arguments
   (e.g. `location` for `getWeather`) the tool already auto-derives.
 
@@ -76,7 +80,7 @@ prompt copy):
 - **ОБРОБКА ПРИВІТАНЬ** — greetings / social phrases in any language must not trigger tools.
 - **ІНСТРУКЦІЇ КОРИСТУВАЧА** — behavioural instructions (units, brevity, language, tone) are acknowledged directly.
 - **НЕВІДОМІ ІМЕНОВАНІ СУТНОСТІ** — any information request about a specific named entity calls webSearch in the SAME turn, silently; the enumeration of request phrasings ("tell me about X", "have you heard of X", etc. — in any language) is framed as a semantic category, not as blacklisted English tokens.
-- **АРГУМЕНТИ, ЯКІ ІНСТРУМЕНТ ВИВОДИТЬ САМ** — if a tool's description says it has a default for an argument (e.g. getWeather → user's location), call the tool without asking the user for that argument.
+- **АРГУМЕНТИ, ЯКІ ІНСТРУМЕНТ ВИВОДИТЬ САМ** — if a tool's description says it has a default for an argument (e.g. getWeather → user's location), call the tool without asking the user for that argument. A default supplies input, not a tool result; data is obtained by executing the tool. The shared `_AUTO_DERIVED_ARGUMENT_GUIDANCE` supplies the same default-input contract to both model sizes. Prefer leaving defaulted optional inputs to the tool when the user has not requested a specific value; supplied values must be grounded in the request or known context. Resolved references count as supplied values. Defaults fill missing values only; explicitly supplied arguments take precedence over profile and current-context defaults. Weather calls preserve named geographic destinations and obtain actual readings for the requested or known default place.
 - **САМОДОСТАТНІ АРГУМЕНТИ ІНСТРУМЕНТУ** — free-form text arguments passed to any tool (search queries, lookup strings, etc.) must be a self-contained restatement of intent with pronouns and ellipsis resolved from conversation history. Tools don't see prior turns. This applies to every tool, including MCP tools we don't own — the rule lives in the system prompt rather than each tool's schema so it generalises.
 
 **Design Rationale:**
@@ -127,3 +131,11 @@ they are contract identifiers the model must emit verbatim:
 2. **Eval tests** (`evals/test_greeting_no_tools.py`):
    - Greetings in multiple languages don't trigger tools
    - Tool-requiring queries still trigger tools
+
+## Remembered personal defaults
+
+The unified persona prompt (`src/jarvis/system_prompt.py`) distinguishes an
+unknown live location from unavailable personal memory. Tool-requested context
+resolution can supply a remembered default; replies explicitly qualify its use
+rather than treating it as detected current state. Unresolved personal inputs
+permit clarification after tool/context resolution has failed.

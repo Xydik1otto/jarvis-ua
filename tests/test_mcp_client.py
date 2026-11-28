@@ -71,7 +71,7 @@ def _make_tracked_doubles(call_count, enter_count, exit_count, *, fail_on_call=N
 
 def _patch_mcp_doubles(monkeypatch, TrackedConn, TrackedSession):
     monkeypatch.setattr(
-        "jarvis.tools.external.mcp_client._resolve_command", lambda c: c
+        "jarvis.tools.external.mcp_client._resolve_command", lambda c, path: c
     )
     monkeypatch.setattr(
         "jarvis.tools.external.mcp_client.stdio_client",
@@ -209,7 +209,7 @@ def test_worker_startup_failure_propagates(monkeypatch, shutdown_persistent_runt
     )
 
     monkeypatch.setattr(
-        "jarvis.tools.external.mcp_client._resolve_command", lambda c: c
+        "jarvis.tools.external.mcp_client._resolve_command", lambda c, path: c
     )
 
     def _broken_stdio_client(params, **kw):
@@ -302,6 +302,182 @@ def test_list_tools_uses_persistent_session(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("raw", ["soon", "nan", "-5", "0", [], {}])
+def test_resolve_invoke_timeout_rejects_invalid_values(raw):
+    """Non-numeric, non-finite, or non-positive ``timeout_sec`` values must
+    fall back to the safe default rather than being passed through to
+    ``Future.result(timeout=...)``, whose wait semantics are undefined for
+    values like ``nan`` or non-positive numbers.
+    """
+    from jarvis.tools.external.mcp_runtime import (
+        _resolve_invoke_timeout,
+        _DEFAULT_INVOKE_TIMEOUT_SEC,
+    )
+
+    assert _resolve_invoke_timeout({"timeout_sec": raw}) == _DEFAULT_INVOKE_TIMEOUT_SEC
+
+
+@pytest.mark.unit
+def test_list_tools_honours_per_server_timeout_sec(
+    monkeypatch, shutdown_persistent_runtime
+):
+    """Discovery (``list_tools``) must respect the same ``timeout_sec``
+    override as ``invoke_tool`` — a server configured with a long budget
+    because its subprocess is slow to spin up needs that same budget for
+    the first discovery call, not just subsequent tool invocations.
+    """
+    import asyncio
+    import concurrent.futures
+    from jarvis.tools.external.mcp_client import MCPClient
+
+    class SlowConn:
+        async def __aenter__(self_):
+            return object(), object()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    class SlowSession:
+        def __init__(self_, read, write):
+            pass
+
+        async def __aenter__(self_):
+            class _S:
+                async def initialize(_self):
+                    return None
+
+                async def list_tools(_self):
+                    await asyncio.sleep(0.5)
+                    return type("LR", (), {"tools": []})()
+
+            return _S()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    _patch_mcp_doubles(monkeypatch, SlowConn, SlowSession)
+
+    client = MCPClient(
+        {
+            "slow": {
+                "transport": "stdio",
+                "command": "/bin/true",
+                "args": [],
+                "timeout_sec": 0.05,
+            }
+        }
+    )
+
+    with pytest.raises(concurrent.futures.TimeoutError):
+        client.list_tools("slow")
+
+
+@pytest.mark.unit
+def test_invoke_tool_honours_per_server_timeout_sec(
+    monkeypatch, shutdown_persistent_runtime
+):
+    """A server config's ``timeout_sec`` must bound how long ``invoke_tool``
+    waits for a slow tool, overriding the runtime's 120s default. Without
+    this, servers whose tools legitimately run long (e.g. delegating a
+    dev task to an external agent) cannot opt into a longer budget, and
+    fast servers cannot opt into a shorter one to fail fast.
+    """
+    import asyncio
+    import concurrent.futures
+    from jarvis.tools.external.mcp_client import MCPClient
+
+    class SlowConn:
+        async def __aenter__(self_):
+            return object(), object()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    class SlowSession:
+        def __init__(self_, read, write):
+            pass
+
+        async def __aenter__(self_):
+            class _S:
+                async def initialize(_self):
+                    return None
+
+                async def call_tool(_self, name, arguments):
+                    await asyncio.sleep(0.5)
+                    return type("R", (), {"content": "done", "isError": False, "meta": None})()
+
+            return _S()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    _patch_mcp_doubles(monkeypatch, SlowConn, SlowSession)
+
+    client = MCPClient(
+        {
+            "slow": {
+                "transport": "stdio",
+                "command": "/bin/true",
+                "args": [],
+                "timeout_sec": 0.05,
+            }
+        }
+    )
+
+    with pytest.raises(concurrent.futures.TimeoutError):
+        client.invoke_tool("slow", "alpha", {})
+
+
+@pytest.mark.unit
+def test_invoke_tool_defaults_timeout_when_unset(
+    monkeypatch, shutdown_persistent_runtime
+):
+    """When a server config has no ``timeout_sec``, the runtime must still
+    fall back to its module-level default rather than waiting forever.
+    """
+    import asyncio
+    import concurrent.futures
+    from jarvis.tools.external.mcp_client import MCPClient
+    from jarvis.tools.external import mcp_runtime as _runtime_mod
+
+    monkeypatch.setattr(_runtime_mod, "_DEFAULT_INVOKE_TIMEOUT_SEC", 0.05)
+
+    class SlowConn:
+        async def __aenter__(self_):
+            return object(), object()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    class SlowSession:
+        def __init__(self_, read, write):
+            pass
+
+        async def __aenter__(self_):
+            class _S:
+                async def initialize(_self):
+                    return None
+
+                async def call_tool(_self, name, arguments):
+                    await asyncio.sleep(0.5)
+                    return type("R", (), {"content": "done", "isError": False, "meta": None})()
+
+            return _S()
+
+        async def __aexit__(self_, *a):
+            return False
+
+    _patch_mcp_doubles(monkeypatch, SlowConn, SlowSession)
+
+    client = MCPClient(
+        {"nolimit": {"transport": "stdio", "command": "/bin/true", "args": []}}
+    )
+
+    with pytest.raises(concurrent.futures.TimeoutError):
+        client.invoke_tool("nolimit", "alpha", {})
+
+
+@pytest.mark.unit
 def test_absolute_path_command_skips_which(monkeypatch, tmp_path):
     """Absolute paths to executables should use os.path.isfile, not shutil.which."""
     from jarvis.tools.external.mcp_client import MCPClient
@@ -324,7 +500,7 @@ def test_absolute_path_command_skips_which(monkeypatch, tmp_path):
     which_called = False
     original_which = __import__("shutil").which
 
-    def tracking_which(cmd):
+    def tracking_which(cmd, path=None):
         nonlocal which_called
         which_called = True
         return original_which(cmd)
@@ -449,7 +625,7 @@ def test_mcp_client_list_and_invoke(monkeypatch):
     monkeypatch.setattr("jarvis.tools.external.mcp_client.stdio_client", lambda params, **kw: FakeCM(FakeSession()))
     monkeypatch.setattr("jarvis.tools.external.mcp_client.ClientSession", FakeClientSession)
     # Avoid PATH check failing in _connect_stdio
-    monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: cmd)
+    monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: cmd)
 
     tools = asyncio.run(client.list_tools_async("fake"))
     assert isinstance(tools, list) and {t["name"] for t in tools} == {"alpha", "beta"}
@@ -457,6 +633,58 @@ def test_mcp_client_list_and_invoke(monkeypatch):
     res = asyncio.run(client.invoke_tool_async("fake", "alpha", {"x": 1}))
     assert res["content"] == "called:alpha:{'x': 1}"
     assert res.get("isError") is False
+    assert res["text"] == "called:alpha:{'x': 1}"
+
+
+@pytest.mark.unit
+class TestFlattenContent:
+    """_flatten_content must extract usable text from real MCP SDK content
+    blocks (mcp.types.TextContent etc.), which are pydantic models, not
+    plain dicts. Reproduces a live-observed bug: a real stdio server's
+    response content fell through to ``str(pydantic_model)``, producing a
+    repr string like "type='text' text='...' annotations=None meta=None"
+    instead of the actual text — silently corrupting every downstream
+    consumer of ``invoke_tool``'s "text" field."""
+
+    def test_extracts_text_from_real_sdk_text_content(self):
+        from mcp.types import TextContent
+        from jarvis.tools.external.mcp_client import _flatten_content
+
+        block = TextContent(type="text", text="hello world")
+        assert _flatten_content([block]) == "hello world"
+
+    def test_extracts_text_from_multiple_real_sdk_text_content_blocks(self):
+        from mcp.types import TextContent
+        from jarvis.tools.external.mcp_client import _flatten_content
+
+        blocks = [
+            TextContent(type="text", text="first"),
+            TextContent(type="text", text="second"),
+        ]
+        assert _flatten_content(blocks) == "first\nsecond"
+
+    def test_still_handles_plain_dict_content(self):
+        from jarvis.tools.external.mcp_client import _flatten_content
+
+        assert _flatten_content([{"type": "text", "text": "plain dict"}]) == "plain dict"
+
+    def test_still_handles_plain_string_content(self):
+        from jarvis.tools.external.mcp_client import _flatten_content
+
+        assert _flatten_content("already a string") == "already a string"
+
+    def test_result_to_dict_uses_real_text_not_repr(self):
+        from mcp.types import TextContent
+        from jarvis.tools.external.mcp_client import _result_to_dict
+
+        class FakeResponse:
+            def __init__(self):
+                self.content = [TextContent(type="text", text='{"content": "note body"}')]
+                self.isError = False
+                self.meta = None
+
+        result = _result_to_dict(FakeResponse())
+        assert result["text"] == '{"content": "note body"}'
 
 
 @pytest.mark.unit
@@ -466,13 +694,13 @@ class TestResolveCommand:
     def test_finds_command_on_path(self, monkeypatch):
         """When shutil.which succeeds, returns that path."""
         from jarvis.tools.external.mcp_client import _resolve_command
-        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: "/usr/bin/npx")
-        assert _resolve_command("npx") == "/usr/bin/npx"
+        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: "/usr/bin/npx")
+        assert _resolve_command("npx", os.environ.get("PATH", "")) == "/usr/bin/npx"
 
     def test_finds_command_in_extra_dirs(self, monkeypatch, tmp_path):
         """When shutil.which fails, probes extra directories."""
         from jarvis.tools.external.mcp_client import _resolve_command
-        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: None)
+        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: None)
 
         # Create a fake executable in a temp dir
         fake_npx = tmp_path / "npx"
@@ -488,14 +716,14 @@ class TestResolveCommand:
         # Skip login shell fallback
         monkeypatch.setattr("jarvis.tools.external.mcp_client._sys.platform", "win32")
 
-        assert _resolve_command("npx") == str(fake_npx)
+        assert _resolve_command("npx", os.environ.get("PATH", "")) == str(fake_npx)
 
     def test_falls_back_to_login_shell(self, monkeypatch):
         """When extra dirs fail, tries bash -lc which."""
         from jarvis.tools.external.mcp_client import _resolve_command
         import subprocess
 
-        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: None)
+        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: None)
         monkeypatch.setattr("jarvis.tools.external.mcp_client._EXTRA_PATH_DIRS", [])
         monkeypatch.setattr("jarvis.tools.external.mcp_client._EXTRA_PATH_GLOBS", [])
         monkeypatch.setattr("jarvis.tools.external.mcp_client._sys.platform", "darwin")
@@ -505,12 +733,12 @@ class TestResolveCommand:
             "subprocess.run",
             lambda *a, **kw: mock_result,
         )
-        assert _resolve_command("npx") == "/opt/homebrew/bin/npx"
+        assert _resolve_command("npx", os.environ.get("PATH", "")) == "/opt/homebrew/bin/npx"
 
     def test_finds_command_via_nvm_glob(self, monkeypatch, tmp_path):
         """When shutil.which and static dirs fail, probes nvm-style version dirs."""
         from jarvis.tools.external.mcp_client import _resolve_command
-        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: None)
+        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: None)
         monkeypatch.setattr("jarvis.tools.external.mcp_client._EXTRA_PATH_DIRS", [])
         monkeypatch.setattr("jarvis.tools.external.mcp_client._sys.platform", "win32")
 
@@ -529,19 +757,19 @@ class TestResolveCommand:
             [str(tmp_path / "*/bin")],
         )
         # Should prefer the highest version (v22) due to reverse sort
-        result = _resolve_command("npx")
+        result = _resolve_command("npx", os.environ.get("PATH", ""))
         assert "v22.22.0" in result
 
     def test_raises_when_not_found_anywhere(self, monkeypatch):
         """When all resolution methods fail, raises FileNotFoundError."""
         from jarvis.tools.external.mcp_client import _resolve_command
-        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd: None)
+        monkeypatch.setattr("jarvis.tools.external.mcp_client.shutil.which", lambda cmd, path=None: None)
         monkeypatch.setattr("jarvis.tools.external.mcp_client._EXTRA_PATH_DIRS", [])
         monkeypatch.setattr("jarvis.tools.external.mcp_client._EXTRA_PATH_GLOBS", [])
         monkeypatch.setattr("jarvis.tools.external.mcp_client._sys.platform", "win32")
 
         with pytest.raises(FileNotFoundError, match="not found on PATH"):
-            _resolve_command("nonexistent-command")
+            _resolve_command("nonexistent-command", os.environ.get("PATH", ""))
 
     def test_absolute_path_verified_directly(self, tmp_path):
         """Absolute paths bypass PATH lookup entirely."""
@@ -550,14 +778,14 @@ class TestResolveCommand:
         fake = tmp_path / "my-server"
         fake.write_text("#!/bin/sh")
         fake.chmod(0o755)
-        assert _resolve_command(str(fake)) == str(fake)
+        assert _resolve_command(str(fake), os.environ.get("PATH", "")) == str(fake)
 
     def test_absolute_path_missing_raises(self, tmp_path):
         """Non-existent absolute path raises FileNotFoundError."""
         from jarvis.tools.external.mcp_client import _resolve_command
 
         with pytest.raises(FileNotFoundError, match="does not exist"):
-            _resolve_command(str(tmp_path / "nope"))
+            _resolve_command(str(tmp_path / "nope"), os.environ.get("PATH", ""))
 
 
 @pytest.mark.unit
@@ -574,7 +802,7 @@ class TestConnectStdioPathInjection:
 
         monkeypatch.setattr(
             "jarvis.tools.external.mcp_client._resolve_command",
-            lambda cmd: str(fake_npx),
+            lambda cmd, path: str(fake_npx),
         )
 
         captured_params = {}
@@ -609,7 +837,7 @@ class TestConnectStdioPathInjection:
 
         monkeypatch.setattr(
             "jarvis.tools.external.mcp_client._resolve_command",
-            lambda cmd: str(fake_npx),
+            lambda cmd, path: str(fake_npx),
         )
 
         captured_params = {}
@@ -641,7 +869,7 @@ class TestConnectStdioPathInjection:
 
         monkeypatch.setattr(
             "jarvis.tools.external.mcp_client._resolve_command",
-            lambda cmd: fake_cmd,
+            lambda cmd, path: fake_cmd,
         )
 
         captured_params = {}

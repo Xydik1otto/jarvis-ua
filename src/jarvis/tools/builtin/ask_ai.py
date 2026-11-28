@@ -87,13 +87,12 @@ class AskAiTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Ask another locally installed AI model to answer a question the "
-            "user's chat model may be weaker at (e.g. code). Use for ANY "
-            "'спитай інший ШІ' / 'ask another AI' / 'питай <model>' request "
-            "where the user names a different assistant or model. Pass "
-            "model='<which AI, as the user named it>' and prompt='<the full "
-            "question to delegate>'. Only catalogued models can be used; "
-            "never invent a model name."
+            "Запитати іншу локально встановлену модель ШІ, якщо основна модель чата "
+            "слабша в цьому питанні (наприклад код). Для БУДЬ-ЯКИХ запитів "
+            "'спитай інший ШІ', 'питай <модель>', коли користувач називає іншого "
+            "асистента чи модель. Передай model='<яка ШІ, як назвав користувач>' "
+            "і prompt='<повне питання для передачі>'. Використовуються лише моделі "
+            "з каталогу; не вигадуй назви моделей."
         )
 
     @property

@@ -23,13 +23,35 @@ which backend is active.
 """
 
 from __future__ import annotations
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 import json
+import time
 import requests
 
 from ..debug import debug_log
-from .backend import LLMBackend, ToolsNotSupportedError
+from . import http
+from .errors import is_timeout_error
+from .streaming import check_stream_deadline, iter_stream_lines
+from .backend import (
+    LLMBackend, ToolsNotSupportedError, response_is_incomplete,
+    strip_nonstandard_message_fields,
+)
+
+
+@dataclass
+class ServerCapabilities:
+    """What an OpenAI-compatible server can actually do, probed with real
+    requests. ``reachable`` is False when the server did not respond at all
+    (wrong URL, server down); the per-feature flags are only meaningful when
+    ``reachable`` is True. ``models`` is the advertised model list."""
+
+    reachable: bool = False
+    chat: bool = False
+    tools: bool = False
+    embeddings: bool = False
+    models: List[str] = field(default_factory=list)
 
 
 def _normalise_response(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -39,11 +61,7 @@ def _normalise_response(data: Dict[str, Any]) -> Dict[str, Any]:
     If the server already returns Ollama's shape (some hybrid servers
     expose both endpoints), the response is passed through unchanged.
 
-    Scope: this helper is OpenAI-shape-specific. Other providers
-    (Anthropic, etc.) need their own normaliser inside their own
-    backend module — Anthropic's content-block + ``tool_use`` shape
-    diverges enough that sharing one normaliser would be more
-    confusing than useful. Keep one normaliser per backend.
+    Response normalisation stays inside the provider backend.
     """
     if "message" in data and isinstance(data["message"], dict):
         return data
@@ -70,8 +88,8 @@ def _normalise_response(data: Dict[str, Any]) -> Dict[str, Any]:
                             try:
                                 decoded_func["arguments"] = json.loads(args)
                             except (json.JSONDecodeError, ValueError):
-                                # Leave as-is; the engine's content-mode
-                                # parser may still recover something.
+                                # Retain malformed data for the reply
+                                # engine to reject without execution.
                                 pass
                         decoded_tc["function"] = decoded_func
                     decoded_calls.append(decoded_tc)
@@ -110,6 +128,7 @@ class OpenAICompatibleBackend(LLMBackend):
         thinking: bool = False,
         num_ctx: int = 4096,
         temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> Optional[str]:
         # ``num_ctx`` and ``thinking`` have no equivalent in the OpenAI
         # shape; servers that need a fixed context window configure it
@@ -127,9 +146,11 @@ class OpenAICompatibleBackend(LLMBackend):
         }
         if temperature is not None:
             payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
@@ -140,6 +161,9 @@ class OpenAICompatibleBackend(LLMBackend):
 
             normalised = _normalise_response(data) if isinstance(data, dict) else None
             if normalised:
+                if response_is_incomplete(normalised):
+                    debug_log("OpenAICompatibleBackend.direct: incomplete generation", "llm")
+                    return None
                 msg = normalised.get("message")
                 if isinstance(msg, dict):
                     content = msg.get("content")
@@ -153,7 +177,9 @@ class OpenAICompatibleBackend(LLMBackend):
             debug_log(f"OpenAICompatibleBackend.direct: timeout after {timeout_sec}s", "llm")
             return None
         except Exception as e:
-            debug_log(f"OpenAICompatibleBackend.direct: request failed — {e}", "llm")
+            # The exception string can embed the full URL (and any query-string
+            # credentials); log only the class so nothing sensitive leaks.
+            debug_log(f"OpenAICompatibleBackend.direct: request failed ({type(e).__name__})", "llm")
             return None
 
         return None
@@ -177,8 +203,9 @@ class OpenAICompatibleBackend(LLMBackend):
             "stream": True,
         }
 
+        deadline = time.monotonic() + timeout_sec
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
@@ -188,7 +215,7 @@ class OpenAICompatibleBackend(LLMBackend):
                 resp.raise_for_status()
 
                 full_response: List[str] = []
-                for raw in resp.iter_lines():
+                for raw in iter_stream_lines(resp, deadline):
                     if not raw:
                         continue
                     line = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw
@@ -214,12 +241,51 @@ class OpenAICompatibleBackend(LLMBackend):
                         if on_token:
                             on_token(content)
 
+                check_stream_deadline(deadline)
                 result = "".join(full_response)
                 return result if result.strip() else None
         except requests.exceptions.Timeout:
+            debug_log(f"openai_compatible streaming: timeout after {timeout_sec}s", "llm")
             return None
         except Exception:
             return None
+
+    @staticmethod
+    def _encode_tool_call_arguments(
+        messages: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Return copied messages with tool-call arguments encoded for the wire.
+
+        The provider requires ``arguments`` to be a JSON string. Response
+        normalisation decodes JSON values for the reply engine, so outbound
+        history re-encodes every non-string value. Invalid object shapes
+        retain their values in failed-call history rather than breaking the
+        provider's wire format. Caller-owned messages and decoded responses
+        retain their original tool-call values, including when a request fails.
+        """
+        encoded_messages = []
+        for msg in messages:
+            encoded_msg = dict(msg)
+            encoded_messages.append(encoded_msg)
+            if msg.get("role") != "assistant":
+                continue
+            tc_list = msg.get("tool_calls")
+            if not isinstance(tc_list, list):
+                continue
+            encoded_calls = []
+            for tc in tc_list:
+                func = tc.get("function")
+                encoded_call = dict(tc)
+                encoded_calls.append(encoded_call)
+                if not isinstance(func, dict):
+                    continue
+                encoded_func = dict(func)
+                args = func.get("arguments", {})
+                if not isinstance(args, str):
+                    encoded_func["arguments"] = json.dumps(args)
+                encoded_call["function"] = encoded_func
+            encoded_msg["tool_calls"] = encoded_calls
+        return encoded_messages
 
     def chat(
         self,
@@ -230,9 +296,11 @@ class OpenAICompatibleBackend(LLMBackend):
         tools: Optional[List[Dict[str, Any]]] = None,
         thinking: bool = False,
     ) -> Optional[Dict[str, Any]]:
+        sanitised = strip_nonstandard_message_fields(messages)
+        sanitised = self._encode_tool_call_arguments(sanitised)
         payload: Dict[str, Any] = {
             "model": chat_model,
-            "messages": messages,
+            "messages": sanitised,
             "stream": False,
         }
         if extra_options and isinstance(extra_options, dict):
@@ -257,7 +325,7 @@ class OpenAICompatibleBackend(LLMBackend):
             payload["tools"] = tools
 
         try:
-            with requests.post(
+            with http.post(
                 f"{self._base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
@@ -268,9 +336,13 @@ class OpenAICompatibleBackend(LLMBackend):
             if isinstance(data, dict):
                 return _normalise_response(data)
         except requests.exceptions.Timeout:
-            print("  ⏱️ LLM request timed out", flush=True)
+            print(f"  ⏱️ LLM request timed out (configured timeout: {timeout_sec:g}s)", flush=True)
             return None
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as exc:
+            if is_timeout_error(exc):
+                debug_log("chat response read timed out (wrapped transport timeout)", "llm")
+                print(f"  ⏱️ LLM request timed out (configured timeout: {timeout_sec:g}s)", flush=True)
+                return None
             # ConnectionError messages embed the configured URL via the
             # underlying urllib3 exception, which can leak account-bearing
             # query strings to stdout. Print only the failure mode and
@@ -306,39 +378,155 @@ class OpenAICompatibleBackend(LLMBackend):
         timeout_sec: float = 15.0,
     ) -> Optional[List[float]]:
         try:
-            resp = requests.post(
+            with http.post(
                 f"{self._base_url}/embeddings",
                 json={"model": model, "input": text},
                 headers=self._headers(),
                 timeout=timeout_sec,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            arr = data.get("data") if isinstance(data, dict) else None
-            if isinstance(arr, list) and arr and isinstance(arr[0], dict):
-                vec = arr[0].get("embedding")
-                if isinstance(vec, list):
-                    return [float(x) for x in vec]
+            ) as resp:
+                resp.raise_for_status()
+                data = resp.json()
+                arr = data.get("data") if isinstance(data, dict) else None
+                if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                    vec = arr[0].get("embedding")
+                    if isinstance(vec, list):
+                        return [float(x) for x in vec]
         except Exception:
             return None
         return None
 
     def list_models(self, timeout_sec: float = 5.0) -> List[str]:
         try:
-            resp = requests.get(
+            with http.get(
                 f"{self._base_url}/models",
                 headers=self._headers(),
                 timeout=timeout_sec,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            arr = data.get("data", []) if isinstance(data, dict) else []
-            names: List[str] = []
-            for m in arr:
-                if isinstance(m, dict):
-                    name = m.get("id")
-                    if isinstance(name, str) and name:
-                        names.append(name)
-            return names
+            ) as resp:
+                resp.raise_for_status()
+                data = resp.json()
+                arr = data.get("data", []) if isinstance(data, dict) else []
+                names: List[str] = []
+                for m in arr:
+                    if isinstance(m, dict):
+                        name = m.get("id")
+                        if isinstance(name, str) and name:
+                            names.append(name)
+                return names
         except Exception:
             return []
+
+    def warm_up(
+        self,
+        model: str,
+        timeout_sec: float = 60.0,
+        keep_alive: str = "30m",
+    ) -> bool:
+        """Warm up the model by sending a minimal inference request.
+
+        Phase 1 (reachability check): calls ``GET /models`` to confirm
+        the server is up and has models loaded. Fast (capped at 25 % of
+        the budget, max 5 s).
+
+        Phase 2 (model loading): sends a single-token chat completion
+        (``max_tokens=1``) so the runtime actually loads the model into
+        memory. Without this, an OpenAI-compatible server may leave the
+        model cold until the first real request, incurring latency on the
+        user's first query. This mirrors what ``OllamaBackend.warm_up()``
+        does.
+
+        ``keep_alive`` is accepted for signature parity with
+        ``OllamaBackend.warm_up`` but ignored: OpenAI-compatible servers
+        manage model residency at server load time and have no per-call
+        keep-alive knob.
+
+        Best-effort: errors are swallowed; ``False`` is returned when the
+        server is unreachable, the model name is missing, or the inference
+        request fails, so the listener can warn the user early."""
+        if not self._base_url or not model:
+            return False
+
+        # Phase 1: reachability probe (fast).
+        list_to = min(max(timeout_sec * 0.25, 1.0), 5.0)
+        if not self.list_models(timeout_sec=list_to):
+            return False
+
+        # Phase 2: minimal inference to force model loading.
+        remaining = max(0.1, timeout_sec - list_to)
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "stream": False,
+        }
+        try:
+            with http.post(
+                f"{self._base_url}/chat/completions",
+                json=payload,
+                headers=self._headers(),
+                timeout=remaining,
+            ) as resp:
+                return resp.ok
+        except Exception:
+            return False
+
+    def check_capabilities(
+        self,
+        chat_model: str,
+        embed_model: Optional[str] = None,
+        timeout_sec: float = 8.0,
+    ) -> ServerCapabilities:
+        """Probe what the server can actually do with real requests: list its
+        models, send a tiny chat completion, try a trivial tool call, and ask
+        for an embedding. Returns raw booleans (formatting is the caller's
+        job). Never raises — every failure mode collapses to a False flag so
+        the setup wizard and startup check can report honestly.
+
+        ``chat`` covers both a plain reply and a tool-call-only reply (an empty
+        ``content`` with ``tool_calls`` still proves the chat endpoint works)."""
+        caps = ServerCapabilities(models=self.list_models(timeout_sec=timeout_sec))
+        if caps.models:
+            caps.reachable = True
+
+        # Cap generation: we only need to know the endpoint answers, so a short
+        # reply keeps the probe fast on large models and avoids a long
+        # generation tripping the timeout and reporting a false "chat broken".
+        probe = [{"role": "user", "content": "ping"}]
+        probe_opts = {"max_tokens": 16}
+        try:
+            resp = self.chat(chat_model, probe, timeout_sec=timeout_sec, extra_options=probe_opts)
+            if isinstance(resp, dict):
+                caps.reachable = True
+                msg = resp.get("message")
+                msg = msg if isinstance(msg, dict) else {}
+                caps.chat = bool((msg.get("content") or "").strip()) or bool(msg.get("tool_calls"))
+        except requests.exceptions.ConnectionError:
+            # Server unreachable — nothing else can succeed either.
+            caps.reachable = False
+            return caps
+        except Exception:
+            pass
+
+        if caps.chat:
+            trivial_tool = [{
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "description": "A no-op used to probe tool support.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }]
+            try:
+                tool_resp = self.chat(chat_model, probe, tools=trivial_tool,
+                                       timeout_sec=timeout_sec, extra_options=probe_opts)
+                caps.tools = isinstance(tool_resp, dict)
+            except ToolsNotSupportedError:
+                caps.tools = False
+            except Exception:
+                caps.tools = False
+
+        em = (embed_model or "").strip() or chat_model
+        if self.embed("ping", em, timeout_sec=timeout_sec):
+            caps.embeddings = True
+            caps.reachable = True
+
+        return caps

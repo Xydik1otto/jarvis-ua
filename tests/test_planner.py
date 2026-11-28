@@ -1,7 +1,7 @@
 """Unit tests for the task-list planner.
 
 These tests verify behaviours, not implementation: the parser cleans up
-messy LLM output, trivial single-reply plans don't leak out, the
+messy LLM output, explicit single-reply plans retain their meaning, the
 fail-open paths return an empty list, and the progress_nudge reflects
 accurate step progression.
 """
@@ -26,7 +26,6 @@ from jarvis.reply.planner import (
     plan_requires_memory,
     progress_nudge,
     resolve_next_tool_call,
-    resolve_planner_model,
     strip_memory_directives,
     plan_has_unresolved_tool_steps,
     tool_names_in_plan,
@@ -34,17 +33,21 @@ from jarvis.reply.planner import (
 )
 
 
+pytestmark = pytest.mark.unit
+
+
 def _cfg(**overrides):
     base = {
         "ollama_base_url": "http://localhost:11434",
         "ollama_chat_model": "gemma4:e2b",
-        "planner_model": "",
-        "tool_router_model": "",
-        "intent_judge_model": "",
+        "fast_model": "",
         "planner_enabled": True,
-        "planner_timeout_sec": 6.0,
+        "planner_timeout_sec": 3.0,
     }
     base.update(overrides)
+    # Mirror config load: Settings always carries the resolved active chat
+    # model in llm_chat_model (= ollama_chat_model on the Ollama path).
+    base.setdefault("llm_chat_model", base["ollama_chat_model"])
     return SimpleNamespace(**base)
 
 
@@ -93,28 +96,31 @@ class TestIsTrivialPlan:
         assert _is_trivial_plan(["a", "b", "c"]) is False
 
 
-class TestResolvePlannerModel:
-    def test_prefers_explicit_planner_model(self):
-        cfg = _cfg(planner_model="gemma-plan", ollama_chat_model="chat")
-        assert resolve_planner_model(cfg) == "gemma-plan"
+class TestPlannerModelTier:
+    """Planning runs on the CHAT tier: the plan is scaffolding the chat model
+    follows, so the two must be matched — never the fast model."""
 
-    def test_tracks_chat_model_by_default(self):
+    def test_tracks_chat_model(self):
+        from jarvis.llm import resolve_model, Tier
         cfg = _cfg(ollama_chat_model="gemma4:e2b")
-        assert resolve_planner_model(cfg) == "gemma4:e2b"
+        assert resolve_model(cfg, Tier.CHAT) == "gemma4:e2b"
 
-    def test_ignores_tool_router_model(self):
-        # Planner must track the chat model — not the router. Upgrading
+    def test_ignores_fast_model(self):
+        # Planner must track the chat model — not the fast tier. Upgrading
         # the chat model through setup must upgrade the planner too.
-        cfg = _cfg(tool_router_model="router-x", ollama_chat_model="chat-y")
-        assert resolve_planner_model(cfg) == "chat-y"
+        from jarvis.llm import resolve_model, Tier
+        cfg = _cfg(fast_model="router-x", ollama_chat_model="chat-y")
+        assert resolve_model(cfg, Tier.CHAT) == "chat-y"
 
     def test_upgrading_chat_model_upgrades_planner(self):
+        from jarvis.llm import resolve_model, Tier
         cfg = _cfg(ollama_chat_model="gpt-oss:20b")
-        assert resolve_planner_model(cfg) == "gpt-oss:20b"
+        assert resolve_model(cfg, Tier.CHAT) == "gpt-oss:20b"
 
     def test_returns_empty_when_no_candidates(self):
+        from jarvis.llm import resolve_model, Tier
         cfg = _cfg(ollama_chat_model="")
-        assert resolve_planner_model(cfg) == ""
+        assert resolve_model(cfg, Tier.CHAT) == ""
 
 
 class TestPlanQuery:
@@ -177,22 +183,6 @@ class TestPlanQuery:
                 [("webSearch", "Search the web.")],
             )
         assert steps == []
-
-    def test_memory_context_arg_still_accepted_for_back_compat(self):
-        """Old callers pass `memory_context=` as a positional or keyword
-        argument. Planner now ignores it (the planner runs before memory
-        search), but the signature must still accept it so downstream
-        code doesn't break."""
-        cfg = _cfg()
-        with patch.object(planner_mod, "call_llm_direct", return_value="Reply to user."):
-            steps = plan_query(
-                cfg,
-                "tell me a joke about cats please",
-                "",
-                [],
-                memory_context="some old memory text",
-            )
-        assert steps == ["Reply to user."]
 
     def test_prompt_warns_against_fabricating_optional_arguments(self):
         """The planner prompt must explicitly tell the model to omit
@@ -281,7 +271,7 @@ class TestResolveNextToolCall:
         with patch.object(planner_mod, "call_llm_direct", return_value=raw):
             result = resolve_next_tool_call(
                 cfg, "webSearch query='weather in Paris'", [], self._schema()
-            )
+            , original_query="webSearch query='weather in Paris'")
         assert result == ("webSearch", {"query": "weather in Paris"})
 
     def test_rejects_unknown_tool(self):
@@ -290,14 +280,14 @@ class TestResolveNextToolCall:
         with patch.object(planner_mod, "call_llm_direct", return_value=raw):
             assert resolve_next_tool_call(
                 cfg, "do the thing", [], self._schema()
-            ) is None
+            , original_query="do the thing") is None
 
     def test_null_means_synthesis(self):
         cfg = _cfg()
         with patch.object(planner_mod, "call_llm_direct", return_value="null"):
             assert resolve_next_tool_call(
                 cfg, "Reply to user", [], self._schema()
-            ) is None
+            , original_query="Reply to user") is None
 
     def test_peels_markdown_fences(self):
         cfg = _cfg()
@@ -305,7 +295,7 @@ class TestResolveNextToolCall:
         with patch.object(planner_mod, "call_llm_direct", return_value=raw):
             result = resolve_next_tool_call(
                 cfg, "search for x", [], self._schema()
-            )
+            , original_query="search for x")
         assert result == ("webSearch", {"query": "x"})
 
     def test_invalid_json_returns_none(self):
@@ -313,11 +303,11 @@ class TestResolveNextToolCall:
         with patch.object(planner_mod, "call_llm_direct", return_value="not json"):
             assert resolve_next_tool_call(
                 cfg, "do the thing", [], self._schema()
-            ) is None
+            , original_query="do the thing") is None
 
     def test_missing_schema_returns_none(self):
         cfg = _cfg()
-        assert resolve_next_tool_call(cfg, "do the thing", [], []) is None
+        assert resolve_next_tool_call(cfg, "do the thing", [], [], original_query="do the thing") is None
 
     def test_drops_unknown_argument_keys(self):
         cfg = _cfg()
@@ -328,7 +318,7 @@ class TestResolveNextToolCall:
         with patch.object(planner_mod, "call_llm_direct", return_value=raw):
             result = resolve_next_tool_call(
                 cfg, "search weather", [], self._schema()
-            )
+            , original_query="search weather")
         assert result == ("webSearch", {"query": "weather"})
 
     def test_deterministic_parse_skips_llm_for_concrete_step(self):
@@ -356,7 +346,7 @@ class TestResolveNextToolCall:
                 "webSearch query='Justin Bieber most famous songs'",
                 [],
                 self._schema(),
-            )
+             original_query="webSearch query='Justin Bieber most famous songs'")
 
         assert result == (
             "webSearch",
@@ -377,7 +367,7 @@ class TestResolveNextToolCall:
                 "mysteryTool query='anything'",
                 [],
                 self._schema(),
-            ) is None
+             original_query="mysteryTool query='anything'") is None
 
     def test_falls_back_to_llm_when_step_has_placeholder(self):
         """Steps containing an ``<entity from step N>`` placeholder need
@@ -397,7 +387,7 @@ class TestResolveNextToolCall:
                 [("webSearch", '{"query": "Possessor director"}',
                   "Possessor directed by Brandon Cronenberg.")],
                 self._schema(),
-            )
+             original_query="webSearch query='films directed by <director name from step 1>'")
         assert result == (
             "webSearch",
             {"query": "films directed by Brandon Cronenberg"},
@@ -429,7 +419,7 @@ class TestResolveNextToolCall:
             }
         ]
         with patch.object(planner_mod, "call_llm_direct") as spy:
-            result = resolve_next_tool_call(cfg, "getWeather", [], schema)
+            result = resolve_next_tool_call(cfg, "getWeather", [], schema, original_query="getWeather")
         assert result == ("getWeather", {})
         assert not spy.called, (
             "Bare tool name must not trigger an LLM round-trip"
@@ -444,7 +434,7 @@ class TestResolveNextToolCall:
                 'webSearch query="weather in Paris"',
                 [],
                 self._schema(),
-            )
+             original_query='webSearch query="weather in Paris"')
         assert result == ("webSearch", {"query": "weather in Paris"})
         assert not spy.called
 
@@ -474,7 +464,7 @@ class TestResolveNextToolCall:
                 "chrome-devtools__navigate_page url='https://youtube.com'",
                 [],
                 schema,
-            )
+             original_query="chrome-devtools__navigate_page url='https://youtube.com'")
         assert result == (
             "chrome-devtools__navigate_page",
             {"url": "https://youtube.com"},
@@ -497,7 +487,7 @@ class TestResolveNextToolCall:
         ]
         raw = '{"name": "freeform", "arguments": {"anything": "goes"}}'
         with patch.object(planner_mod, "call_llm_direct", return_value=raw):
-            result = resolve_next_tool_call(cfg, "do it", [], schema)
+            result = resolve_next_tool_call(cfg, "do it", [], schema, original_query="do it")
         assert result == ("freeform", {"anything": "goes"})
 
 
@@ -547,7 +537,7 @@ class TestUrlArgNormalisation:
                 "chrome-devtools__navigate_page page='[youtube.com](http://youtube.com)'",
                 [],
                 self._navigate_schema(),
-            )
+             original_query="chrome-devtools__navigate_page page='[youtube.com](http://youtube.com)'")
         assert result == (
             "chrome-devtools__navigate_page",
             {"url": "http://youtube.com"},
@@ -565,7 +555,7 @@ class TestUrlArgNormalisation:
                 "chrome-devtools__navigate_page page='youtube.com'",
                 [],
                 self._navigate_schema(),
-            )
+             original_query="chrome-devtools__navigate_page page='youtube.com'")
         assert result == (
             "chrome-devtools__navigate_page",
             {"url": "https://youtube.com"},
@@ -582,7 +572,7 @@ class TestUrlArgNormalisation:
                 "chrome-devtools__navigate_page url='youtube.com'",
                 [],
                 self._navigate_schema(),
-            )
+             original_query="chrome-devtools__navigate_page url='youtube.com'")
         assert result == (
             "chrome-devtools__navigate_page",
             {"url": "https://youtube.com"},
@@ -597,7 +587,7 @@ class TestUrlArgNormalisation:
                 "chrome-devtools__navigate_page url='https://youtube.com/feed/trending'",
                 [],
                 self._navigate_schema(),
-            )
+             original_query="chrome-devtools__navigate_page url='https://youtube.com/feed/trending'")
         assert result == (
             "chrome-devtools__navigate_page",
             {"url": "https://youtube.com/feed/trending"},
@@ -630,7 +620,7 @@ class TestUrlArgNormalisation:
                 "webSearch find tutorials",
                 [],
                 schema,
-            )
+             original_query="webSearch find tutorials")
         assert result == ("webSearch", {"query": "youtube.com tutorials"})
 
 
@@ -638,11 +628,12 @@ class TestToolStepsOf:
     def test_multi_step_drops_final_synthesis_step(self):
         assert tool_steps_of(["a", "b", "reply"]) == ["a", "b"]
 
-    def test_single_step_has_no_tool_steps(self):
-        """A 1-step plan is reply-only by contract (rule 9), so it
-        contributes no tool steps. Engine uses this to skip the
-        direct-exec path and the progress nudge for pure-reply plans."""
-        assert tool_steps_of(["only"]) == []
+    def test_single_reply_step_has_no_tool_steps(self):
+        """A 1-step 'Reply to the user.' plan has no tool steps.
+        A 1-step tool plan like 'webSearch query='foo'' IS a tool step."""
+        assert tool_steps_of(["Reply to the user."]) == []
+        assert tool_steps_of(["Synthesis complete."]) == []
+        assert tool_steps_of(["webSearch query='foo'"]) == ["webSearch query='foo'"]
 
     def test_empty_plan(self):
         assert tool_steps_of([]) == []
@@ -788,3 +779,86 @@ class TestPlanHasUnresolvedToolSteps:
         assert plan_has_unresolved_tool_steps(
             plan, ["chrome-devtools__navigate_page"]
         ) is False
+
+
+class TestStopOnlyPlanGuard:
+    """Post-plan guard in plan_query rejects stop-only plans."""
+
+    def test_stop_only_plan_returns_empty(self):
+        cfg = _cfg()
+        with patch.object(planner_mod, "call_llm_direct", return_value="stop"):
+            steps = plan_query(
+                cfg,
+                "why haven't you answered me",
+                "user: how's the weather?\nassistant: I can check that for you.",
+                [("getWeather", "Weather tool"), ("stop", "Stop tool")],
+            )
+        assert steps == [], (
+            "stop-only plan should be rejected and return empty list, "
+            "so the engine falls through to the tool router + chat model"
+        )
+
+    def test_case_variants_rejected(self):
+        """Guard handles case-insensitive stop variants."""
+        cfg = _cfg()
+        for variant in ["Stop", "STOP", "  stop  "]:
+            with patch.object(planner_mod, "call_llm_direct",
+                              return_value=variant):
+                steps = plan_query(
+                    cfg, "go away", "",
+                    [("stop", "Stop tool")],
+                )
+            assert steps == [], f"'{variant}' should be rejected"
+
+    def test_punctuated_stop_rejected(self):
+        """Guard strips trailing punctuation like 'stop.' or 'stop!'."""
+        cfg = _cfg()
+        for variant in ["stop.", "stop!", "stop?", "Stop."]:
+            with patch.object(planner_mod, "call_llm_direct",
+                              return_value=variant):
+                steps = plan_query(
+                    cfg, "go away", "",
+                    [("stop", "Stop tool")],
+                )
+            assert steps == [], f"'{variant}' should be rejected"
+
+    def test_multiple_stop_steps_also_rejected(self):
+        cfg = _cfg()
+        with patch.object(planner_mod, "call_llm_direct",
+                          return_value="stop\nstop"):
+            steps = plan_query(
+                cfg,
+                "just go away",
+                "",
+                [("stop", "Stop tool")],
+            )
+        assert steps == []
+
+    def test_stop_as_part_of_multi_step_plan_preserved(self):
+        """stop as one step among others is not rejected — the guard
+        only fires when EVERY step is a stop."""
+        cfg = _cfg()
+        with patch.object(planner_mod, "call_llm_direct",
+                          return_value="webSearch query='weather'\nstop"):
+            steps = plan_query(
+                cfg,
+                "check the weather",
+                "",
+                [("webSearch", "Web search"), ("stop", "Stop tool")],
+            )
+        assert len(steps) == 2
+
+
+class TestPlannerPromptRule13:
+    """Rule 13 forbids emitting 'stop' as a plan step."""
+
+    def test_prompt_contains_stop_rule(self):
+        prompt = planner_mod._PROMPT_TEMPLATE.lower()
+        assert "never emit `stop`" in prompt, (
+            "Planner prompt must explicitly forbid emitting 'stop' "
+            "as a plan step (rule 13)."
+        )
+        assert "main assistant decides when to stop" in prompt, (
+            "Rule 13 must explain that the main assistant handles "
+            "termination at runtime."
+        )

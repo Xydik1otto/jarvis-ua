@@ -192,14 +192,12 @@ class PersonaTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Remember personal facts about the user and reuse them in every "
-            "reply. Use for ANY personalisation request: 'запам'ятай, що мене "
-            "звати Олена', 'моє ім'я', 'звертайся до мене', 'я працюю ', "
-            "'відповідай коротко', 'що ти про мене знаєш', 'забудь мою "
-            "професію', 'remember my name', 'call me doctor', 'what do you "
-            "know about me', 'forget my profession'. Actions: get (field), "
-            "set (field, value), list, delete (field). Fields: name, "
-            "address_name, favourite_topics, communication_style (коротко or "
+            "Запам'ятовувати особисті факти про користувача й враховувати їх у кожній "
+            "відповіді. Для БУДЬ-ЯКИХ запитів персоналізації: 'запам'ятай, що мене "
+            "звати Олена', 'моє ім'я', 'звертайся до мене', 'я працюю лікарем', "
+            "'відповідай коротко', 'що ти про мене знаєш', 'забудь мою професію'. "
+            "Дії: get (field), set (field, value), list, delete (field). Поля: name, "
+            "address_name, favourite_topics, communication_style (коротко або "
             "детально), profession, preferences."
         )
 
@@ -297,7 +295,7 @@ class PersonaTool(Tool):
         context.user_print(f"💾 Запам'ятав: {field} = {pretty}")
         return ToolExecutionResult(
             success=True,
-            data={"field": field, "value": stored},
+            result_metadata={"field": field, "value": stored},
             reply_text=f"Saved {field}: {pretty}",
         )
 

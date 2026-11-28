@@ -18,28 +18,28 @@ calling so the reply engine can fall back to text-based), and
 :func:`extract_text_from_response` (normalises content across known
 response shapes).
 
-``import requests`` is re-exported so tests that patch
-``jarvis.llm.requests.post`` to intercept HTTP traffic work without
-reaching into the per-backend modules.
 """
 
 from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
-import requests  # noqa: F401  — re-exported for test patching, see module docstring
-
 from .backend import LLMBackend, ToolsNotSupportedError
-from .ollama import OllamaBackend, extract_text_from_response
-from .openai_compatible import OpenAICompatibleBackend
+from .ollama import OllamaBackend, check_version, extract_text_from_response
+from .openai_compatible import OpenAICompatibleBackend, ServerCapabilities
 from .factory import get_embedding_backend, get_llm_backend
+from .tiers import Tier, resolve_model
 
 __all__ = [
     "LLMBackend",
     "OllamaBackend",
     "OpenAICompatibleBackend",
+    "ServerCapabilities",
+    "Tier",
     "ToolsNotSupportedError",
+    "check_version",
     "get_llm_backend",
     "get_embedding_backend",
+    "resolve_model",
     "extract_text_from_response",
     "call_llm_direct",
     "call_llm_streaming",
@@ -56,6 +56,7 @@ def call_llm_direct(
     thinking: bool = False,
     num_ctx: int = 4096,
     temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
 ) -> Optional[str]:
     """Single-shot system+user call against an Ollama instance at
     ``base_url``. Convenience helper for callers that only have a base
@@ -69,6 +70,7 @@ def call_llm_direct(
         thinking=thinking,
         num_ctx=num_ctx,
         temperature=temperature,
+        max_tokens=max_tokens,
     )
 
 

@@ -46,7 +46,7 @@ from helpers import (
 
 # Phrases that indicate the model deflected to asking for location instead of
 # calling the tool. These are English-language signals for the gpt-oss/gemma
-# judge models we evaluate against. CLAUDE.md forbids hardcoded language
+# judge models we evaluate against. AGENTS.md forbids hardcoded language
 # patterns in production code paths (the assistant supports arbitrary
 # languages), but eval assertions against a specific English-speaking judge
 # model are scoped to that judge and don't leak into the product.
