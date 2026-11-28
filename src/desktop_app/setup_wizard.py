@@ -374,7 +374,9 @@ try:
         QDoubleSpinBox,
         QRadioButton, QButtonGroup, QStackedWidget, QLayout, QBoxLayout
     )
-    from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, QObject
+    from PyQt6.QtCore import (
+        Qt, QTimer, pyqtSignal, QThread, QObject, QEvent, QCoreApplication
+    )
     from PyQt6.QtGui import QFont, QColor, QPalette, QPixmap, QPainter
 
     from desktop_app.qt_worker import KeepAliveWorker
@@ -417,6 +419,8 @@ except ImportError:
     Qt = None
     QTimer = None
     QObject = None
+    QEvent = None
+    QCoreApplication = None
     KeepAliveWorker = object
 
     def pyqtSignal(*args, **kwargs):
@@ -487,17 +491,186 @@ class CommandWorker(KeepAliveWorker):
             self.completed.emit(False, f"❌ Помилка: {str(e)}")
 
 
+class _ScrollSync(QObject):
+    """Watch one scroll area so its content stays clamped, dense and fitted.
+
+    Qt only re-lays a scroll area's widget when the scroll area itself is
+    resized. That misses two cases: a content widget whose minimum size hint
+    grows or shrinks after the fact (word-wrapped labels changing text), and
+    viewport width changes that arrive while the page is not being resized.
+    The filter reacts to viewport and content resizes so the page can re-clamp
+    the content width and re-evaluate its density at the right moments.
+    """
+
+    def __init__(self, page, scroll):
+        super().__init__(scroll)
+        self._page = page
+        self._scroll = scroll
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Type.Resize:
+            return False
+        scroll = self._scroll
+        content = scroll.widget()
+        if content is not None and scroll.widgetResizable() and obj is scroll.viewport():
+            width = scroll.viewport().width()
+            if width > 0:
+                content.setMaximumWidth(width)
+        try:
+            self._page._adapt_density()
+        except RuntimeError:
+            return False  # page torn down while the filter was attached
+        return False
+
+
 class ScrollableWizardPage(QWizardPage):
     """Keep page content at its minimum usable size inside a scroll viewport."""
+
+    # Escalating density steps applied while scroll content still overflows
+    # its viewport: (side margin shave, top/bottom margin shave,
+    # (margin side floor, margin top/bottom floor), spacing scale, spacing
+    # floor). Each step tightens the top-level layout and direct card
+    # layouts a bit more; scrolling remains the last resort.
+    _COMPACT_STEPS = (
+        ((6, 4), (10, 6), 0.7, 8),
+        ((6, 4), (8, 6), 0.8, 5),
+        ((4, 2), (6, 4), 0.8, 4),
+    )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         columns = getattr(self, "_responsive_columns", None)
         if columns is not None:
+            # Pages whose card columns stay readable side by side on narrower
+            # windows opt in through _columns_min_width; the default keeps the
+            # stacked layout until the window is truly wide.
+            threshold = getattr(self, "_columns_min_width", 1040)
             columns.setDirection(
-                QBoxLayout.Direction.LeftToRight if self.width() >= 820
+                QBoxLayout.Direction.LeftToRight if self.width() >= threshold
                 else QBoxLayout.Direction.TopToBottom
             )
+        self._update_stage_visibility()
+        self._clamp_scroll_widths()
+        self._adapt_density()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        wizard = self.wizard()
+        if wizard is None or wizard.wizardStyle() == QWizard.WizardStyle.ModernStyle:
+            return
+        # On Windows a wizard style other than Modern drops its whole body by
+        # the Vista title-bar height once shown. The theme is built on the
+        # flat modern layout, so normalize after the wizard window settles.
+        QTimer.singleShot(0, self._normalize_wizard_style)
+
+    def _normalize_wizard_style(self):
+        try:
+            wizard = self.wizard()
+        except RuntimeError:
+            return  # page torn down before the deferred pass ran
+        if wizard is not None and wizard.wizardStyle() == QWizard.WizardStyle.AeroStyle:
+            wizard.setWizardStyle(QWizard.WizardStyle.ModernStyle)
+
+    def _update_stage_visibility(self):
+        for label in getattr(self, "_stage_labels", ()):
+            label.setVisible(self.width() >= 1150)
+
+    def _clamp_scroll_widths(self):
+        """Never let long text widen a page past its own viewport.
+
+        Word-wrapped labels report their unwrapped width as the size hint,
+        which would otherwise force a horizontal scrollbar on narrow windows.
+        Capping each scroll content to the viewport width makes the text wrap
+        and keeps navigation reachable.
+        """
+        for scroll in self.findChildren(QScrollArea):
+            content = scroll.widget()
+            if content is None or not scroll.widgetResizable():
+                continue
+            width = scroll.viewport().width()
+            if width > 0:
+                content.setMaximumWidth(width)
+
+    def _install_scroll_syncs(self):
+        """Attach resize watchers to every scroll area of this page."""
+        for scroll in self.findChildren(QScrollArea):
+            if any(isinstance(watcher, _ScrollSync) for watcher in scroll.children()):
+                continue
+            watcher = _ScrollSync(self, scroll)
+            watcher.setParent(scroll)
+            scroll.viewport().installEventFilter(watcher)
+            content = scroll.widget()
+            if content is not None:
+                content.installEventFilter(watcher)
+
+    def _adapt_density(self):
+        """Tighten spacing while scroll content still overflows its viewport.
+
+        The widget is sized to the layout's height-for-width, so measure the
+        real overflow from the widget height, not just the minimum hint.
+        Density escalates step by step and re-checks on a settled layout, so
+        content that fits again after a step stops tightening immediately.
+        """
+        for scroll in self.findChildren(QScrollArea):
+            content = scroll.widget()
+            if content is None:
+                continue
+            viewport_h = scroll.viewport().height()
+            if viewport_h <= 0:
+                continue
+            level = getattr(content, "_compact_level", 0)
+            if level >= len(self._COMPACT_STEPS):
+                continue
+            if (content.height() <= viewport_h
+                    and content.minimumSizeHint().height() <= viewport_h):
+                continue
+            self._apply_compact_step(content, level)
+            content._compact_level = level + 1
+            content.updateGeometry()
+            # QScrollArea only re-lays its widget on its own events; ask it to
+            # re-evaluate so the shrunken minimum actually takes effect.
+            if QCoreApplication is not None:
+                QCoreApplication.postEvent(
+                    scroll, QEvent(QEvent.Type.LayoutRequest))
+            QTimer.singleShot(0, self._adapt_density_soon)
+
+    def _adapt_density_soon(self):
+        try:
+            self._adapt_density()
+        except RuntimeError:
+            return  # page torn down before the deferred pass ran
+
+    def _apply_compact_step(self, content, level):
+        (side_shave, tb_shave), (side_floor, tb_floor), scale, spacing_floor = \
+            self._COMPACT_STEPS[level]
+        lay = content.layout()
+        if lay is None:
+            return
+        self._compact_layout(lay, side_shave, tb_shave, side_floor, tb_floor,
+                             scale, spacing_floor)
+        for i in range(lay.count()):
+            item = lay.itemAt(i)
+            widget = item.widget()
+            if widget is not None and widget.layout() is not None:
+                self._compact_layout(widget.layout(), side_shave, tb_shave,
+                                     side_floor, tb_floor, scale, spacing_floor)
+            sub = item.layout()
+            if sub is not None:
+                self._compact_layout(sub, side_shave, tb_shave,
+                                     side_floor, tb_floor, scale, spacing_floor)
+
+    @staticmethod
+    def _compact_layout(lay, side_shave, tb_shave, side_floor, tb_floor,
+                        scale, spacing_floor):
+        margins = lay.contentsMargins()
+        lay.setContentsMargins(
+            max(margins.left() - side_shave, side_floor),
+            max(margins.top() - tb_shave, tb_floor),
+            max(margins.right() - side_shave, side_floor),
+            max(margins.bottom() - tb_shave, tb_floor),
+        )
+        if lay.spacing() >= 0:
+            lay.setSpacing(max(round(lay.spacing() * scale), spacing_floor))
 
     def setLayout(self, layout):
         has_scroll = any(isinstance(layout.itemAt(i).widget(), QScrollArea)
@@ -516,15 +689,23 @@ class ScrollableWizardPage(QWizardPage):
         brand.setObjectName("setupBrand")
         header.addWidget(brand)
         header.addStretch()
+        stage_labels = []
         for index, name in enumerate(("Голос", "Інтелект", "Можливості", "Готово")):
             label = QLabel(f"{index + 1:02}  {name}")
             label.setObjectName("setupStage")
             label.setProperty("active", index == stage)
             header.addWidget(label)
+            stage_labels.append(label)
+        # On a narrow window the breadcrumb row alone is wider than the page
+        # and would force a horizontal scrollbar; keep it for wide windows
+        # only and let the page itself carry the current step.
+        self._stage_labels = stage_labels
+        self._update_stage_visibility()
         layout.insertLayout(0, header)
         # Pages with a dedicated scroll area already provide overflow handling.
         if has_scroll:
             super().setLayout(layout)
+            self._install_scroll_syncs()
             return
         content = QWidget()
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
@@ -537,6 +718,7 @@ class ScrollableWizardPage(QWizardPage):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
         super().setLayout(outer)
+        self._install_scroll_syncs()
 
 
 class SetupWizard(QWizard):
@@ -704,6 +886,7 @@ class WelcomePage(ScrollableWizardPage):
 
         title = QLabel("Вітаємо у твоєму Джарвісі")
         title.setObjectName("title")
+        title.setWordWrap(True)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header_layout.addWidget(title)
 
@@ -925,6 +1108,7 @@ class ProviderChoicePage(ScrollableWizardPage):
 
         title = QLabel("Обери свій локальний інтелект")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -1126,6 +1310,10 @@ class OpenAICompatiblePage(ScrollableWizardPage):
 
     _DEFAULT_BASE_URL = "http://localhost:1234/v1"  # LM Studio default
 
+    # The connection and model cards stay readable side by side from ~900px
+    # page width; stacking them any earlier makes short windows scroll a lot.
+    _columns_min_width = 900
+
     # Well-known local OpenAI-compatible servers, used both for the app preset
     # picker and for auto-discovery. All loopback, so probing never leaves the
     # machine.
@@ -1151,6 +1339,7 @@ class OpenAICompatiblePage(ScrollableWizardPage):
 
         title = QLabel("Підключи свій сервер моделей")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -1225,7 +1414,7 @@ class OpenAICompatiblePage(ScrollableWizardPage):
         # Fast model link toggle + selector
         self._openai_linked = False
         self._openai_link_cb = QCheckBox(
-            "Використовувати модель чату для швидких задач")
+            "Швидкі задачі через модель чату")
         self._openai_link_cb.setChecked(False)
         self._openai_link_cb.setStyleSheet("font-size: 13px; color: #e4e4e7; padding: 4px 0;")
         self._openai_link_cb.toggled.connect(self._on_openai_link_toggled)
@@ -1251,7 +1440,7 @@ class OpenAICompatiblePage(ScrollableWizardPage):
         # Shown only when the probe finds the server can't embed: a one-click
         # way to keep full semantic memory by routing embeddings to Ollama.
         self._use_ollama_embed = QCheckBox(
-            "Використовувати Ollama для ембедингів пам'яті")
+            "Ollama для ембедингів пам'яті")
         self._use_ollama_embed.setVisible(False)
         self._use_ollama_embed.toggled.connect(lambda *_: self.completeChanged.emit())
         form.addWidget(self._use_ollama_embed)
@@ -1806,6 +1995,7 @@ class OllamaInstallPage(ScrollableWizardPage):
         # Header
         title = QLabel("Завантаж моделі до себе")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel("Ollama потрібна, щоб запускати локальні ШІ-моделі для Джарвіса.")
@@ -1949,6 +2139,7 @@ class OllamaServerPage(ScrollableWizardPage):
         # Header
         title = QLabel("Розбуди свій сервер моделей")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel("Щоб Джарвіс використовував ШІ-моделі, сервер Ollama має працювати.")
@@ -2138,6 +2329,10 @@ class ModelsPage(ScrollableWizardPage):
     _ALL_MODELS = MODEL_OPTIONS
     _FAST_MODEL_IDS = SUPPORTED_FAST_MODEL_IDS
 
+    # Two model columns fit side by side on mid-size windows; stacking them
+    # earlier makes short windows scroll for no good reason.
+    _columns_min_width = 900
+
     # VRAM overhead for always-running companion models (MB).
     # nomic-embed-text: ~1 GB for ~1.5K dim semantic search.
     _EMBED_VRAM_MB = 1024
@@ -2171,6 +2366,7 @@ class ModelsPage(ScrollableWizardPage):
 
         title = QLabel("Обери ШІ-моделі")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -2232,6 +2428,7 @@ class ModelsPage(ScrollableWizardPage):
 
         # Fast model dropdown
         fast_label = QLabel("⚡ Швидка модель (наміри голосу, маршрутизація інструментів)")
+        fast_label.setWordWrap(True)
         fast_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #a78bfa;")
         card_layout.addWidget(fast_label)
 
@@ -2255,6 +2452,7 @@ class ModelsPage(ScrollableWizardPage):
         vl.setContentsMargins(24, 16, 24, 16)
         vl.setSpacing(4)
         self._vram_label = QLabel("")
+        self._vram_label.setWordWrap(True)
         self._vram_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #e4e4e7;")
         vl.addWidget(self._vram_label)
         self._vram_detail = QLabel("")
@@ -2659,6 +2857,7 @@ class WhisperSetupPage(ScrollableWizardPage):
             subtitle_text = "Обери мовний режим і розмір моделі розпізнавання."
 
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(subtitle_text)
@@ -2864,6 +3063,9 @@ class WhisperSetupPage(ScrollableWizardPage):
         self.install_mlx_btn.clicked.connect(self._install_mlx_whisper)
         btn_layout.addWidget(self.install_mlx_btn)
 
+        self._fit_button_text(self.install_ffmpeg_btn)
+        self._fit_button_text(self.install_mlx_btn)
+
         btn_layout.addStretch()
         mlx_layout.addLayout(btn_layout)
 
@@ -2887,6 +3089,12 @@ class WhisperSetupPage(ScrollableWizardPage):
 
         self._is_complete = True  # Always complete - model selection can always proceed
         self._worker: Optional[CommandWorker] = None
+
+    def _fit_button_text(self, button):
+        # QSS padding is not part of the text advance; size the button so
+        # its caption is never clipped, including emoji-width glyphs.
+        needed = button.fontMetrics().horizontalAdvance(button.text()) + 48
+        button.setMinimumWidth(max(button.minimumWidth(), needed))
 
     def _get_current_model_options(self) -> list:
         """Get the model options list based on current language mode.
@@ -3120,7 +3328,7 @@ class WhisperSetupPage(ScrollableWizardPage):
             self._update_status_row(self.ffmpeg_status, "❌ Не встановлено", False)
             self.install_ffmpeg_btn.setEnabled(True)
             self.install_ffmpeg_btn.setText("🎬 Встановити FFmpeg")
-
+        self._fit_button_text(self.install_ffmpeg_btn)
         # Update MLX Whisper status
         if status.is_mlx_whisper_installed:
             self._update_status_row(self.mlx_status, "✅ Встановлено", True)
@@ -3136,6 +3344,7 @@ class WhisperSetupPage(ScrollableWizardPage):
             self.install_mlx_btn.setEnabled(True)
             self.install_mlx_btn.setText("🧠 Встановити MLX Whisper")
             self.install_mlx_btn.setVisible(True)
+        self._fit_button_text(self.install_mlx_btn)
 
         # Update status message based on setup state
         if status.is_fully_setup:
@@ -3172,6 +3381,7 @@ class WhisperSetupPage(ScrollableWizardPage):
 
         self.install_ffmpeg_btn.setEnabled(False)
         self.install_ffmpeg_btn.setText("⏳ Встановлення…")
+        self._fit_button_text(self.install_ffmpeg_btn)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.log_output.setVisible(True)
@@ -3186,6 +3396,7 @@ class WhisperSetupPage(ScrollableWizardPage):
         """Install MLX Whisper via pip."""
         self.install_mlx_btn.setEnabled(False)
         self.install_mlx_btn.setText("⏳ Встановлення…")
+        self._fit_button_text(self.install_mlx_btn)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.log_output.setVisible(True)
@@ -3209,7 +3420,7 @@ class WhisperSetupPage(ScrollableWizardPage):
         self.progress.setVisible(False)
         self.install_ffmpeg_btn.setEnabled(True)
         self.install_ffmpeg_btn.setText("🎬 Встановити FFmpeg")
-
+        self._fit_button_text(self.install_ffmpeg_btn)
         if success:
             self._refresh_mlx_status()
         else:
@@ -3221,7 +3432,7 @@ class WhisperSetupPage(ScrollableWizardPage):
         self.progress.setVisible(False)
         self.install_mlx_btn.setEnabled(True)
         self.install_mlx_btn.setText("🧠 Встановити MLX Whisper")
-
+        self._fit_button_text(self.install_mlx_btn)
         if success:
             self._refresh_mlx_status()
             # MLX may have been installed while this page was open. Rebuild
@@ -3279,6 +3490,7 @@ class LocationPage(ScrollableWizardPage):
         # Header
         title = QLabel("Підкажи Джарвісу, де ти")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel("Локація допомагає Джарвісі давати погоду, локальні сервіси й відповіді з урахуванням часу.")
@@ -3571,6 +3783,7 @@ class DictationPage(ScrollableWizardPage):
         # Header
         title = QLabel("Твої слова, будь-де")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -3740,6 +3953,7 @@ class MCPPage(ScrollableWizardPage):
         # Header
         title = QLabel("Дай Джарвісу більше можливостей")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -3904,6 +4118,7 @@ class SearchProvidersPage(ScrollableWizardPage):
 
         title = QLabel("Залишайся допитливим")
         title.setObjectName("title")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         subtitle = QLabel(
@@ -4072,6 +4287,7 @@ class CompletePage(ScrollableWizardPage):
         # Header
         title = QLabel("Знайомся, твій Джарвіс")
         title.setObjectName("title")
+        title.setWordWrap(True)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
 
