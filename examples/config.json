@@ -112,7 +112,7 @@
   "document_search_enabled": false,
   "document_search_paths": [],
   "dictation_enabled": true,
-  "dictation_hotkey": "ctrl+cmd",
+  "dictation_hotkey": "ctrl+alt",
   "dictation_filler_removal": false,
   "dictation_thinking_enabled": false,
   "dictation_custom_dictionary": [],
@@ -121,10 +121,10 @@
     {
       "name": "YouTube",
       "aliases": [
-        "\u044e\u0442\u0443\u0431",
-        "\u044e\u0443\u0442\u0443\u0431",
+        "ютуб",
+        "юутуб",
         "youtube",
-        "\u0432\u0456\u0434\u0435\u043e \u043d\u0430 \u044e\u0442\u0443\u0431\u0456"
+        "відео на ютубі"
       ],
       "command": "https://www.youtube.com/results?search_query={query}",
       "needs_query": true
@@ -132,9 +132,9 @@
     {
       "name": "Google",
       "aliases": [
-        "\u0433\u0443\u0433\u043b",
+        "гугл",
         "google",
-        "\u043f\u043e\u0448\u0443\u043a \u0432 \u0456\u043d\u0442\u0435\u0440\u043d\u0435\u0442\u0456"
+        "пошук в інтернеті"
       ],
       "command": "https://www.google.com/search?q={query}",
       "needs_query": true
@@ -152,8 +152,8 @@
     {
       "name": "DeepSeek Coder",
       "aliases": [
-        "\u0434\u0456\u043f\u0441\u0456\u043a",
-        "\u0434\u0438\u043f\u0441\u0438\u043a",
+        "діпсік",
+        "дипсик",
         "deepseek",
         "deepseek coder"
       ],
@@ -162,7 +162,7 @@
     {
       "name": "Qwen Coder",
       "aliases": [
-        "\u043a\u0432\u0456\u043d \u043a\u043e\u0434\u0435\u0440",
+        "квін кодер",
         "qwen coder",
         "qwen2.5-coder"
       ],
@@ -171,7 +171,7 @@
     {
       "name": "Qwen",
       "aliases": [
-        "\u043a\u0432\u0456\u043d",
+        "квін",
         "qwen"
       ],
       "model": "qwen2.5:7b-instruct"

@@ -15,13 +15,19 @@
 ---
 
 <p align="center">
-  <img src="docs/img/face.png" alt="Jarvis Face" width="400">
+  <img src="docs/img/face.png" alt="Jarvis Face" width="420">
 </p>
 
 <p align="center">
-  <img src="docs/img/memory-viewer-diary.png" alt="Memory Viewer - Diary" width="280">
-  <img src="docs/img/memory-viewer-knowledge.png" alt="Memory Viewer - Knowledge Graph" width="280">
-  <img src="docs/img/memory-viewer-meals.png" alt="Memory Viewer - Meals" width="280">
+  <img src="docs/img/memory-viewer-diary.png" alt="Memory Viewer - Diary" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/img/memory-viewer-knowledge.png" alt="Memory Viewer - Knowledge Graph" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/img/memory-viewer-meals.png" alt="Memory Viewer - Meals" width="720">
 </p>
 
 ## Why Jarvis?
@@ -151,16 +157,31 @@ Get the latest from [GitHub Releases](https://github.com/isair/jarvis/releases):
 Jarvis starts listening automatically — just say "Jarvis" and talk!
 
 <p align="center">
-  <img src="docs/img/setup-wizard-initial-check.png" alt="Setup - Initial Check" width="200">
-  <img src="docs/img/setup-wizard-model.png" alt="Setup - Model Selection" width="200">
-  <img src="docs/img/setup-wizard-whisper.png" alt="Setup - Whisper" width="200">
-  <img src="docs/img/setup-wizard-dictation.png" alt="Setup - Dictation" width="200">
-  <img src="docs/img/setup-wizard-mcp.png" alt="Setup - MCP Servers" width="200">
-  <img src="docs/img/setup-wizard-complete.png" alt="Setup - Complete" width="200">
+  <img src="docs/img/setup-wizard-initial-check.png" alt="Setup - Initial Check" width="420">
 </p>
 
 <p align="center">
-  <img src="docs/img/logs.png" alt="Real-time Logs" width="500">
+  <img src="docs/img/setup-wizard-model.png" alt="Setup - Model Selection" width="420">
+</p>
+
+<p align="center">
+  <img src="docs/img/setup-wizard-whisper.png" alt="Setup - Whisper" width="420">
+</p>
+
+<p align="center">
+  <img src="docs/img/setup-wizard-dictation.png" alt="Setup - Dictation" width="420">
+</p>
+
+<p align="center">
+  <img src="docs/img/setup-wizard-mcp.png" alt="Setup - MCP Servers" width="420">
+</p>
+
+<p align="center">
+  <img src="docs/img/setup-wizard-complete.png" alt="Setup - Complete" width="420">
+</p>
+
+<p align="center">
+  <img src="docs/img/logs.png" alt="Real-time Logs" width="720">
 </p>
 
 ## Features
@@ -192,8 +213,11 @@ The setup wizard will guide you through model selection and installation on firs
 Most users won't need to change anything. Open **⚙️ Settings** from the tray menu to configure Jarvis through a graphical interface — no JSON editing required. Settings are saved to `~/.config/jarvis/config.json`.
 
 <p align="center">
-  <img src="docs/img/settings-window.png" alt="Settings Window" width="500">
-  <img src="docs/img/settings-mcp.png" alt="Settings - MCP Servers" width="500">
+  <img src="docs/img/settings-window.png" alt="Settings Window" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/img/settings-mcp.png" alt="Settings - MCP Servers" width="720">
 </p>
 
 <details>
@@ -310,8 +334,11 @@ Field logs show `🧩 Memory digest: …` and `🧩 Tool digest: …` lines when
 Hold a hotkey to record speech, release to paste the transcription into any app. Works everywhere — your editor, browser, chat, terminal. Completely local, completely free.
 
 <p align="center">
-  <img src="docs/img/dictation-history.png" alt="Dictation History" width="400">
-  <img src="docs/img/setup-wizard-dictation.png" alt="Setup Wizard - Dictation" width="400">
+  <img src="docs/img/dictation-history.png" alt="Dictation History" width="720">
+</p>
+
+<p align="center">
+  <img src="docs/img/setup-wizard-dictation.png" alt="Setup Wizard - Dictation" width="420">
 </p>
 
 | Platform | Default hotkey |

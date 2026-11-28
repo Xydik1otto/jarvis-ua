@@ -763,6 +763,10 @@ def export_example_config(include_db_path: bool = False) -> Dict[str, Any]:
     if not include_db_path:
         # Use a user-friendly path for examples
         config["db_path"] = "~/.local/share/jarvis/jarvis.db"
+    # The published example must be identical on every platform, so it
+    # carries the portable hotkey instead of the platform-specific runtime
+    # default; the app still picks the native default when the key is unset.
+    config["dictation_hotkey"] = "ctrl+alt"
     return config
 
 

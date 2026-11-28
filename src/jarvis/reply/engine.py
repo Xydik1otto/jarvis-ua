@@ -1051,10 +1051,12 @@ def _live_time_location_string(cfg) -> str:
         # reading: small models sometimes "explain" a bare zone abbreviation
         # ('EET') by inventing a mixed-language expansion; handing them the
         # correct expansion removes the reason to improvise one. The note is
-        # attached only for the Kyiv zone this install is configured for;
-        # other zones get the bare clock line.
+        # attached only for the Kyiv zone this install is configured for —
+        # or when no location is configured at all and the clock falls back
+        # to system time. Other resolved zones get the bare clock line.
         clock = format_time_context(tz_name)
-        if tz_name in (None, "Europe/Kiev", "Europe/Kyiv") or " EET" in clock or " EEST" in clock:
+        kyiv_zone = tz_name in ("Europe/Kiev", "Europe/Kyiv") or " EET" in clock or " EEST" in clock
+        if not getattr(cfg, 'location_enabled', True) or kyiv_zone:
             tz_note = "(EET — східноєвропейський час, UTC+2; улітку EEST, UTC+3). Кажи користувачу просто «за київським часом». "
         else:
             tz_note = ""
